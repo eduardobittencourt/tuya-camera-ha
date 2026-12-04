@@ -1,4 +1,4 @@
 # CI-only FFmpeg 9.0.2 static binary, distributed in the Linux x86_64 wheel.
 # Not a Home Assistant integration dependency or part of the release ZIP.
-imageio-ffmpeg==0.8.1 \
-    --hash=sha256:050d6850601c3b3890bd2b28306f3b842b3daea390a561101174375a1c460bda
+imageio-ffmpeg==0.8.2 \
+    --hash=sha256:4749aa8d7c46c0c194373e97d0dba0b8cee66cd1c4fcea84a91ac37d46f79dc1

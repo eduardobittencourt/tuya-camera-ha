@@ -35,8 +35,10 @@ After changing dependencies, regenerate the locks, run `pip check`, and validate
 both the Python and synthetic-media suites in a fresh environment:
 
 ```sh
-uv pip compile pyproject.toml --extra test --generate-hashes --python-version 3.14.8 \
-  --python-platform x86_64-unknown-linux-gnu --output-file requirements-test.txt --no-annotate
+uv pip compile pyproject.toml --extra test --generate-hashes \
+  --only-binary :all: --no-binary aiortc --no-binary pyric --no-binary pyturbojpeg --no-binary tuya-mobile \
+  --python-version 3.14.8 --python-platform x86_64-unknown-linux-gnu \
+  --output-file requirements-test.txt --no-annotate
 printf 'setuptools>=77\nwheel\n' | uv pip compile - --generate-hashes \
   --python-version 3.14.8 --output-file requirements-build.txt --no-annotate
 ```
@@ -45,7 +47,7 @@ The official plugin enables custom integrations by default. Tests import helpers
 from `pytest_homeassistant`; `-p no:respx` lets Home Assistant install its HTTP
 client alias before respx loads, as required by the plugin. Coverage and test
 timeouts are declared explicitly rather than inherited from the old plugin.
-The synthetic WebRTC probe uses the pinned aioice 0.13 API, including its
+The synthetic WebRTC probe uses the pinned aioice 0.15 API, including its
 separate STUN integrity check.
 
 A regression test checks that every declared test dependency matches the lock.
