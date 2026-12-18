@@ -122,7 +122,7 @@ class MediaLANDevice:
         return await self.media.local_request(self.camera_id, "refresh")
 
     async def set_value(self, index, value, nowait=True):
-        await self.media.local_request(self.camera_id, "set", index=str(index), value=value)
+        return await self.media.local_request(self.camera_id, "set", index=str(index), value=value)
 
     async def heartbeat(self):
         return None  # The signaling owner already sends heartbeats.
@@ -420,7 +420,7 @@ class LocalCamera:
                         last_heartbeat = last_status = time.monotonic()
                     elif not self.on_demand and time.monotonic() - last_status >= 30:
                         if self.media_client:
-                            await self._call(self._device.refresh)
+                            self._apply(await self._call(self._device.refresh))
                         elif not self._apply(await self._call(self._device.status)):
                             self.status = "disconnected"
                             await self._close()

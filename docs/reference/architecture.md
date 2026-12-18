@@ -14,7 +14,10 @@ For supported protocol-3.3 and protocol-3.4 devices, `media/lan.py` owns
 signaling and encrypted LAN media. `media/kcp.py` provides bounded message
 reassembly, ordering and retransmission. Always-on protocol-3.4 LAN cameras keep one shared
 persistent TCP 6668 signaling connection reused across DP controls and media
-sessions. Battery cameras and legacy 3.3 cameras open it on demand. The entity adapter in `lan.py`
+sessions. Battery cameras and legacy 3.3 cameras open it on demand.
+Outside playback, wired 3.3 cameras use short connections for status and
+settings. Live event delivery on these cameras requires an active session.
+A cloud wake can precede a LAN retry without changing the playback transport. The entity adapter in `lan.py`
 shares that signaling session for camera reports and allowlisted controls. Other
 profiles use TinyTuya for controls. Periodic status refreshes are skipped while
 media is active and must not interrupt a shared media session.

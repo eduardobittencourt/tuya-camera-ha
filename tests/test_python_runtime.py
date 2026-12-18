@@ -691,13 +691,17 @@ async def test_media_stall_notifies_signal_waiters():
     assert not session.signaling.dp_reply_event.is_set()
 
 
-async def test_standby_command_after_cloud_wake_without_lan_video():
+@pytest.mark.parametrize("silent", [False, True])
+async def test_standby_command_after_cloud_wake_without_lan_video(silent):
     runtime = MediaRuntime(AsyncMock(), entry_data(LOGIN), Mock(), Mock())
     camera = {"camera_id": "cam", "local": {"version": "3.4", "host": "192.168.0.2"}}
     factory = AsyncMock(side_effect=AssertionError("No LAN playback for a setting"))
     runtime.media["cam"] = MediaSource(factory, Mock(), Mock())
     asleep, awake, wake = AsyncMock(), AsyncMock(), AsyncMock()
-    asleep.connect.side_effect = OSError()
+    if silent:
+        asleep.usable_report.wait.side_effect = TimeoutError()
+    else:
+        asleep.connect.side_effect = OSError()
     awake.failed = asyncio.Event()
     awake.usable_report = asyncio.Event()
     awake.usable_report.set()
@@ -743,3 +747,30 @@ async def test_battery_control_reuses_playback_socket():
         await asyncio.wait_for(task, 2)
     assert source.session._owns_signaling
     assert not source.lock.locked()
+
+
+async def test_failed_offer_invalidates_battery_command_socket():
+    runtime = MediaRuntime(AsyncMock(), entry_data(LOGIN), Mock(), Mock())
+    shared = runtime.command_signalings["cam"] = AsyncMock()
+    shared.host = "192.168.0.2"
+    session = AsyncMock()
+    session.start.side_effect = TimeoutError()
+    with patch("custom_components.tuya_camera.media.runtime.LanSession", return_value=session), pytest.raises(MediaError):
+        await runtime._open({"camera_id": "cam", "local": {}}, True, Mock())
+    assert not runtime.command_signalings
+    shared.close.assert_awaited_once()
+
+
+async def test_persistent_playback_retries_lan_after_cloud_wake():
+    runtime = MediaRuntime(AsyncMock(), entry_data(LOGIN), Mock(), Mock())
+    camera = runtime.persistent_cameras["cam"] = {"camera_id": "cam", "local": {}}
+    signaling, wake, session = AsyncMock(), AsyncMock(), AsyncMock()
+    signaling.host = "192.168.0.2"
+    runtime.ensure_signaling = AsyncMock(side_effect=[ConnectionRefusedError(), signaling])
+    with patch("custom_components.tuya_camera.media.runtime.CloudSession", return_value=wake), \
+         patch("custom_components.tuya_camera.media.runtime.LanSession", return_value=session):
+        assert await runtime._open(camera, True, Mock()) is session
+    wake.start.assert_awaited_once()
+    wake.close.assert_awaited_once()
+    session.start.assert_awaited_once()
+    assert runtime.ensure_signaling.await_count == 2

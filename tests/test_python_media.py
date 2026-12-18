@@ -348,3 +348,29 @@ async def test_synthetic_lan_34_camera_reuses_tcp_and_pcmu_audio(monkeypatch, so
         await signaling_server.wait_closed()
         transport.close()
     assert not runtime.signalings
+
+
+async def test_idle_legacy_wired_status_and_control(monkeypatch, socket_enabled):
+    camera = SyntheticCamera([])
+    server = await asyncio.start_server(camera.signaling, "127.0.0.1", 0)
+    monkeypatch.setattr(lan, "SIGNAL_PORT", server.sockets[0].getsockname()[1])
+    data = {
+        "application": "tuya_smart", "username": "u", "api_host": "a1.tuyaus.com",
+        "sid": "s", "ecode": "e", "uid": "account-user", "partner_identity": "p", "phone_device_id": "d",
+        "cameras": [{"camera_id": "legacy", "local": {
+            "host": "127.0.0.1", "version": "3.3", "local_key": KEY.decode(), "media_password": "synthetic",
+            "schema": [{"id": 1, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}}],
+        }}],
+    }
+    runtime = MediaRuntime(None, data, lambda: None, lambda: None)
+    async with server:
+        await runtime.start()
+        try:
+            assert await runtime.local_request("legacy", "status") == {"dps": {"1": True}}
+            assert await runtime.local_request("legacy", "set", index="1", value=False) == {"dps": {"1": False}}
+            assert await runtime.local_request("legacy", "refresh") == {"dps": {"1": False}}
+            assert camera.tcp_connections == 3
+            assert runtime.media["legacy"].session is None
+            assert not runtime.signalings
+        finally:
+            await runtime.stop()
