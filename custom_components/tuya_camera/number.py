@@ -31,9 +31,12 @@ class CameraNumber(LocalEntity, RestoreNumber):
         super().__init__(entry, camera, code, name)
         prop = self.local.schema[code]["property"]
         self._factor = 10 ** prop.get("scale", 0)
-        self._attr_native_min_value = prop["min"] / self._factor
-        self._attr_native_max_value = prop["max"] / self._factor
-        self._attr_native_step = prop.get("step", 1) / self._factor
+        self._min_raw = prop["min"]
+        self._max_raw = prop["max"]
+        self._step_raw = prop.get("step", 1)
+        self._attr_native_min_value = self._min_raw / self._factor
+        self._attr_native_max_value = self._max_raw / self._factor
+        self._attr_native_step = self._step_raw / self._factor
         self._attr_native_unit_of_measurement = prop.get("unit") or None
         if code in ("temp_min_cvalue", "temp_max_cvalue"):
             self._attr_device_class = NumberDeviceClass.TEMPERATURE
@@ -46,6 +49,15 @@ class CameraNumber(LocalEntity, RestoreNumber):
 
     async def async_set_native_value(self, value: float) -> None:
         raw = value * self._factor
+        if self.device_class == NumberDeviceClass.TEMPERATURE and self._step_raw > 0:
+            tolerance = self._step_raw / 2 + 1e-6
+            if not (self._min_raw - tolerance <= raw <= self._max_raw + tolerance):
+                raise HomeAssistantError("Invalid camera value")
+            clamped = min(max(raw, self._min_raw), self._max_raw)
+            steps = round((clamped - self._min_raw) / self._step_raw)
+            snapped = min(max(self._min_raw + steps * self._step_raw, self._min_raw), self._max_raw)
+            await self.local.write(self.code, int(snapped))
+            return
         if abs(raw - round(raw)) > 1e-6:
             raise HomeAssistantError("Invalid camera value")
         await self.local.write(self.code, round(raw))

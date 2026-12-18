@@ -451,29 +451,30 @@ class LocalCamera:
         except Exception:  # noqa: BLE001 - no dependency details in HA errors
             raise HomeAssistantError("The camera LAN connection is unavailable") from None
 
-    async def _prepare_battery_command(self, code: str) -> None:
+    async def _prepare_battery_command(self, code: str, *, require_observed: bool = True) -> None:
         """Finish the initial read burst before sending the first CONTROL."""
         if self._control_initialized:
             return
         _LOGGER.debug("Waiting for initial report for %s", code)
-        # Restored observations may include settings/sensors that this session
-        # never reports. Only the requested setting gates its own command.
-        deadline = time.monotonic() + 20
-        retry_at = time.monotonic() + 5
-        refreshed = False
-        heartbeat = time.monotonic()
-        while code not in self._connection_observed:
-            if self._stopping.is_set() or time.monotonic() >= deadline:
-                raise HomeAssistantError("The camera did not finish its initial LAN state report")
-            if time.monotonic() - heartbeat >= 10:
-                await self._call(self._device.heartbeat)
-                heartbeat = time.monotonic()
-            if not refreshed and time.monotonic() >= retry_at:
-                # The startup refresh can be ignored while a battery IPC wakes.
-                # Retry only the requested setting, once and before CONTROL.
-                await self._call(self._device.updatedps, [int(self.schema[code]["id"])], True)
-                refreshed = True
-            self._apply(await self._call(self._device.receive))
+        if require_observed:
+            # Restored observations may include settings/sensors that this session
+            # never reports. Only the requested setting gates its own command.
+            deadline = time.monotonic() + 20
+            retry_at = time.monotonic() + 5
+            refreshed = False
+            heartbeat = time.monotonic()
+            while code not in self._connection_observed:
+                if self._stopping.is_set() or time.monotonic() >= deadline:
+                    raise HomeAssistantError("The camera did not finish its initial LAN state report")
+                if time.monotonic() - heartbeat >= 10:
+                    await self._call(self._device.heartbeat)
+                    heartbeat = time.monotonic()
+                if not refreshed and time.monotonic() >= retry_at:
+                    # The startup refresh can be ignored while a battery IPC wakes.
+                    # Retry only the requested setting, once and before CONTROL.
+                    await self._call(self._device.updatedps, [int(self.schema[code]["id"])], True)
+                    refreshed = True
+                self._apply(await self._call(self._device.receive))
         # Drain duplicates and the tail of the initialization batch. A timeout
         # ends the drain; no extra DP query may overtake the following CONTROL.
         deadline = time.monotonic() + 3
@@ -542,7 +543,7 @@ class LocalCamera:
                 raise HomeAssistantError("The camera LAN connection is unavailable")
             try:
                 if self.on_demand:
-                    await self._prepare_battery_command(code)
+                    await self._prepare_battery_command(code, require_observed=confirm)
                 revision = self._revisions.get(code, 0)
                 _LOGGER.debug("Sending LAN command for %s", code)
                 if self.on_demand or self.media_client:

@@ -25,7 +25,7 @@ not establish support for additional retail models.
 - Received audio includes implemented G.711 and PCM paths. Other codecs are not guaranteed.
 - HLS and WebRTC playback use HA's native media components.
 - Settings and telemetry are LAN-only, created from valid reports and capabilities.
-- PTZ, two-way audio and interactive MFA/captcha are not exposed.
+- Basic LAN PTZ controls are exposed as button entities when declared by the device schema (`ptz_control` / `ptz_stop`); two-way audio and interactive MFA/captcha are not exposed.
 - Tuya private APIs can change. Model, firmware, app and regional accounts affect compatibility.
 
 ## Internet and battery cameras

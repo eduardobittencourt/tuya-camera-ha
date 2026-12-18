@@ -115,6 +115,19 @@ def test_lan_media_detects_audio_codec_from_rtp_header(rtp_pt, expected_codec, e
     assert received == [("audio", expected_payload, expected_step, False)]
 
 
+def test_open_media_packet_skips_rtp_csrc_extension_and_padding():
+    payload = b"\xff\x7f\xfe\x7e"
+    # V=2, P=1, X=1, CC=1 -> 0xB1; PT=0 (PCMU)
+    rtp_hdr = struct.pack("!BBHII", 0xB1, 0, 1, 320, 11)
+    csrc = struct.pack("!I", 0x11223344)
+    ext = struct.pack("!HHI", 0xBEDE, 1, 0xAABBCCDD)
+    padding = b"\x00\x02"
+    rtp_pkt = rtp_hdr + csrc + ext + payload + padding
+    header = struct.pack("<I", 0x10005) + bytes(28)
+    sub = struct.pack("<I", len(rtp_pkt)) + rtp_pkt
+    assert open_media_packet(KEY, seal(KEY, header + sub)) == (0x10005, payload, 0, 0)
+
+
 def test_lan_media_uses_camera_capture_timestamp_ms_for_video_bursts():
     received = []
     session = LanSession({"local": {"host": "192.168.0.2", "local_key": KEY.decode()}}, "test", lambda *a: received.append(a))
@@ -126,7 +139,7 @@ def test_lan_media_uses_camera_capture_timestamp_ms_for_video_bursts():
     assert [pkt[2] for pkt in received] == [0, 11250, 22500]
 
 
-async def test_lan_signaling_set_dp_preserves_queued_event_reports():
+async def test_lan_signaling_set_dp_preserves_unrelated_telemetry_and_events():
     from unittest.mock import AsyncMock
 
     camera = {
@@ -137,20 +150,76 @@ async def test_lan_signaling_set_dp_preserves_queued_event_reports():
             "local_key": KEY.decode(),
             "schema": [
                 {"id": 101, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}},
+                {"id": 142, "code": "sensor_temperature", "mode": "ro", "property": {"type": "value"}},
                 {"id": 237, "code": "baby_cry_upload", "mode": "ro", "property": {"type": "string"}},
             ],
         },
     }
     signaling = LanSignaling(camera, "uid")
     signaling.send = AsyncMock()
-    signaling.reports.put_nowait({"101": True})
+    signaling.reports.put_nowait({"101": True, "142": 22})
     signaling.reports.put_nowait({"101": False, "237": "cry-fingerprint"})
 
     await signaling.set_dp("101", False)
 
     signaling.send.assert_awaited_once()
-    assert signaling.reports.qsize() == 1
+    assert signaling.reports.qsize() == 2
+    assert signaling.reports.get_nowait() == {"142": 22}
     assert signaling.reports.get_nowait() == {"237": "cry-fingerprint"}
+
+
+async def test_lan_signaling_bounds_stalled_send_and_close(monkeypatch):
+    import asyncio
+    from unittest.mock import Mock
+
+    import custom_components.tuya_camera.media.lan as media_lan
+
+    monkeypatch.setattr(media_lan, "SIGNAL_WRITE_TIMEOUT", 0.05)
+    monkeypatch.setattr(media_lan, "SIGNAL_CLOSE_TIMEOUT", 0.05)
+    camera = {"camera_id": "cam34", "local": {"host": "192.168.0.50", "version": "3.4", "local_key": KEY.decode()}}
+    signaling = LanSignaling(camera, "uid")
+    writer = Mock()
+    writer.transport = Mock()
+
+    async def stall():
+        await asyncio.sleep(10)
+
+    writer.drain = stall
+    writer.wait_closed = stall
+    signaling.writer = writer
+
+    with pytest.raises(TimeoutError):
+        await signaling.send(9)
+    assert signaling.failed.is_set()
+    writer.transport.abort.assert_called_once()
+
+    writer.transport.abort.reset_mock()
+    await signaling.close()
+    assert signaling.writer is None
+    writer.close.assert_called_once()
+    writer.transport.abort.assert_called_once()
+
+
+def test_rtsp_audio_does_not_forward_mismatched_codec_after_describe():
+    import asyncio
+    from types import SimpleNamespace
+
+    source = MediaSource(lambda _: None, lambda: None)
+    source.session = SimpleNamespace(audio_codec="L16/8000/1")
+    old_client = asyncio.Queue()
+    source.consumers.add(old_client)
+    assert "L16/8000/1" in source.sdp("rtsp://127.0.0.1:8554/cam", queue=old_client)
+
+    source.session.audio_codec = "PCMU/8000/1"
+    source.packet("audio", b"\xff\x7f", 160, False)
+    assert old_client.empty()
+
+    new_client = asyncio.Queue()
+    source.consumers.add(new_client)
+    assert "PCMU/8000/1" in source.sdp("rtsp://127.0.0.1:8554/cam", queue=new_client)
+    source.packet("audio", b"\xff\x7f", 320, False)
+    assert old_client.empty()
+    assert new_client.qsize() == 1
 
 
 def test_rtsp_sdp_includes_sprop_parameter_sets_when_sps_pps_present():

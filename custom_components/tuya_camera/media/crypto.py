@@ -131,10 +131,29 @@ def open_media_packet(key: bytes, data: bytes) -> tuple[int, bytes, int | None, 
     cmd = struct.unpack_from("<I", msg)[0]
     timestamp_ms = struct.unpack_from("<Q", msg, 8)[0]
     sub = msg[32:]
-    has_rtp = len(sub) >= 16 and struct.unpack_from("<I", sub)[0] == len(sub) - 4
-    rtp_pt = (sub[5] & 0x7F) if has_rtp and (sub[4] & 0xC0) == 0x80 else None
-    offset = 16 if has_rtp else 8
-    return cmd, sub[offset:], rtp_pt, timestamp_ms
+    has_len_header = len(sub) >= 16 and struct.unpack_from("<I", sub)[0] == len(sub) - 4
+    if has_len_header and (sub[4] & 0xC0) == 0x80:
+        vpxcc = sub[4]
+        rtp_pt = sub[5] & 0x7F
+        offset = 16 + 4 * (vpxcc & 0x0F)
+        if offset > len(sub):
+            return 0, b"", None, 0
+        if vpxcc & 0x10:
+            if offset + 4 > len(sub):
+                return 0, b"", None, 0
+            ext_words = struct.unpack_from("!H", sub, offset + 2)[0]
+            offset += 4 + 4 * ext_words
+            if offset > len(sub):
+                return 0, b"", None, 0
+        end = len(sub)
+        if vpxcc & 0x20:
+            pad_len = sub[-1]
+            if pad_len == 0 or offset + pad_len > end:
+                return 0, b"", None, 0
+            end -= pad_len
+        return cmd, sub[offset:end], rtp_pt, timestamp_ms
+    offset = 16 if has_len_header else 8
+    return cmd, sub[offset:], None, timestamp_ms
 
 
 def open_media(key: bytes, data: bytes) -> tuple[int, bytes]:

@@ -412,13 +412,17 @@ async def test_runtime_selects_lan_for_34_wired_camera_offline_and_reuses_signal
         signaling.failed = asyncio.Event()
         signaling.initial_report = asyncio.Event()
         signaling.initial_report.set()
-        signaling.values = {"101": True}
+        signaling.values = {"101": True, "115": "alarm-b"}
         signaling.reports = asyncio.Queue()
-        signaling.reports.put_nowait({"101": False})
+        # Pre-snapshot queued alarms must be drained by status() so older alarms are not replayed live.
+        signaling.reports.put_nowait({"115": "alarm-a"})
+        signaling.reports.put_nowait({"115": "alarm-b"})
 
         with patch("custom_components.tuya_camera.media.runtime.LanSignaling", return_value=signaling) as ctor, \
              patch("custom_components.tuya_camera.media.runtime.resolve_host", return_value="192.168.0.50"):
-            assert await runtime.local_request("cam34", "status") == {"dps": {"101": True}}
+            assert await runtime.local_request("cam34", "status") == {"dps": {"101": True, "115": "alarm-b"}}
+            assert signaling.reports.empty()
+            signaling.reports.put_nowait({"101": False})
             assert await runtime.local_request("cam34", "receive") == {"dps": {"101": False}}
             assert await runtime.local_request("cam34", "refresh") == {"dps": {}}
             signaling.query_dps.assert_awaited_once()
@@ -545,3 +549,54 @@ async def test_runtime_invalidates_shared_signaling_on_startup_timeout_and_suppr
     finally:
         await runtime.stop()
     fresh_signaling.close.assert_awaited_once()
+
+
+async def test_runtime_rejects_signaling_failed_during_setup_and_keeps_empty_schema_on_demand(socket_enabled):
+    data = entry_data(LOGIN)
+    data["cameras"] = [
+        {
+            "camera_id": "cam34",
+            "camera_name": "Wired",
+            "local": {
+                "host": "192.168.0.50",
+                "version": "3.4",
+                "local_key": KEY.decode(),
+                "media_password": "secret",
+                "schema": [{"id": 101, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}}],
+            },
+        },
+        {
+            "camera_id": "cam_empty",
+            "camera_name": "Unknown Schema",
+            "local": {
+                "host": "192.168.0.51",
+                "version": "3.3",
+                "local_key": KEY.decode(),
+                "media_password": "secret",
+                "schema": [],
+            },
+        },
+    ]
+    runtime = MediaRuntime(AsyncMock(), data, Mock(), Mock())
+    await runtime.start()
+    try:
+        assert "cam34" in runtime.persistent_cameras
+        # Empty schema must not skip cloud-wake fallback.
+        assert "cam_empty" not in runtime.persistent_cameras
+        assert runtime.sources["cam_empty"]["persistent"] is False
+
+        broken = AsyncMock()
+        broken.host = "192.168.0.50"
+        broken.failed = asyncio.Event()
+        broken.initial_report = asyncio.Event()
+        broken.start_io.side_effect = broken.failed.set
+        broken.initial_report.set()
+
+        with patch("custom_components.tuya_camera.media.runtime.LanSignaling", return_value=broken), \
+             patch("custom_components.tuya_camera.media.runtime.resolve_host", return_value="192.168.0.50"), \
+             pytest.raises(MediaError, match="unavailable"):
+            await runtime.local_request("cam34", "status")
+        broken.close.assert_awaited_once()
+        assert "cam34" not in runtime.signalings
+    finally:
+        await runtime.stop()

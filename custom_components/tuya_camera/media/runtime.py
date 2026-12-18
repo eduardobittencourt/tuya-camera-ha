@@ -51,7 +51,8 @@ class MediaRuntime:
                 and local.get("version") in SUPPORTED_LAN_VERSIONS
                 and local.get("media_password")
             )
-            on_demand = any(item.get("code") == "wireless_electricity" for item in local.get("schema", []))
+            schema = local.get("schema", [])
+            on_demand = not schema or any(item.get("code") == "wireless_electricity" for item in schema)
             if use_lan and not on_demand:
                 self.persistent_cameras[cid] = camera
                 self._signaling_locks[cid] = asyncio.Lock()
@@ -98,6 +99,8 @@ class MediaRuntime:
                 await signaling.start_io()
                 with suppress(TimeoutError):
                     await asyncio.wait_for(signaling.initial_report.wait(), 2)
+                if signaling.failed.is_set():
+                    raise ConnectionError("LAN signaling closed during setup")
             except BaseException:
                 await signaling.close()
                 raise
@@ -237,6 +240,8 @@ class MediaRuntime:
         if target is None:
             raise MediaError("Local media is inactive")
         if operation == "status":
+            while not target.reports.empty():
+                target.reports.get_nowait()
             return {"dps": dict(target.values)}
         if operation == "refresh":
             if active_session is None and not self._starting_media.get(camera_id):

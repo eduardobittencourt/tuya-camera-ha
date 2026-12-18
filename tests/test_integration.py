@@ -340,6 +340,11 @@ async def test_fahrenheit_restart_restores_temperature_sensor_and_thresholds_in_
     bridge.sources = {camera_id: {"hevc": False}}
     bridge.source_url.side_effect = lambda cid: f"rtsp://127.0.0.1:1234/{cid}"
     simulate_idle = False
+    values = {"145": 80, "142": 200, "240": 30, "241": 0}
+    device = MagicMock()
+    device.generate_payload.side_effect = lambda _cmd, dps, uid="": dps
+    device.send.side_effect = lambda dps: (values.update(dps) or {"dps": values.copy()})
+    device.receive.side_effect = lambda: None
 
     async def start(local):
         if simulate_idle:
@@ -347,7 +352,10 @@ async def test_fahrenheit_restart_restores_temperature_sensor_and_thresholds_in_
             return
         local.connected, local.status = True, "connected"
         local._ready.set()
-        local._apply({"dps": {"145": 80, "142": 200, "240": 30, "241": 0}})
+        local._device = device
+        local.wake_media = None
+        local._control_initialized = True
+        local._apply({"dps": values.copy()})
 
     with patch.object(FFmpegManager, "async_get_version", return_value=("7.0.2", 7)), \
          patch("custom_components.tuya_camera.MediaRuntime", return_value=bridge), \
@@ -366,6 +374,14 @@ async def test_fahrenheit_restart_restores_temperature_sensor_and_thresholds_in_
         assert low.attributes["unit_of_measurement"] == "°F"
         assert float(high.state) == pytest.approx(86.0)
         assert high.attributes["unit_of_measurement"] == "°F"
+
+        # Writing 87 °F (~30.56 °C) must snap to the 1 °C schema grid (31 °C) instead of failing.
+        await hass.services.async_call("number", "set_value", {"entity_id": high.entity_id, "value": 87}, blocking=True)
+        await hass.async_block_till_done()
+        assert values["240"] == 31
+        assert entry.runtime_data.local_cameras[camera_id].values["temp_max_cvalue"] == 31
+        values["240"] = 30
+        entry.runtime_data.local_cameras[camera_id].values["temp_max_cvalue"] = 30
 
         last_observed = entry.runtime_data.local_cameras[camera_id].observed_at["sensor_temperature"]
         assert await hass.config_entries.async_unload(entry.entry_id)
@@ -392,3 +408,33 @@ async def test_fahrenheit_restart_restores_temperature_sensor_and_thresholds_in_
         assert float(hass.states.get(high.entity_id).state) == pytest.approx(86.0)
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
+
+
+async def test_battery_camera_send_action_skips_waiting_for_write_only_ptz_observation(hass):
+    from custom_components.tuya_camera.lan import LocalCamera
+
+    camera = {
+        "camera_id": "bat_ptz",
+        "camera_name": "Battery PTZ",
+        "local": {
+            "local_key": KEY,
+            "schema": [
+                {"id": 145, "code": "wireless_electricity", "mode": "ro",
+                 "property": {"type": "value", "min": 0, "max": 100, "scale": 0, "step": 1}},
+                {"id": 116, "code": "ptz_stop", "mode": "wo", "property": {"type": "bool"}},
+            ],
+        },
+    }
+    local = LocalCamera(hass, "entry_bat", camera, account_uid="uid")
+    device = MagicMock()
+    device.generate_payload.side_effect = lambda _cmd, dps, uid="": dps
+    device.send.return_value = {}
+    device.receive.return_value = None
+    local._device = device
+    local.connected = True
+    local._ready.set()
+
+    await local.send_action("ptz_stop", True)
+
+    device.send.assert_called_once_with({"116": True})
+    assert local.connected

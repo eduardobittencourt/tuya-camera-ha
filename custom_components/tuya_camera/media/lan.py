@@ -29,6 +29,8 @@ from .crypto import (
 from .kcp import KCP
 
 SIGNAL_PORT = 6668
+SIGNAL_WRITE_TIMEOUT = 5.0
+SIGNAL_CLOSE_TIMEOUT = 2.0
 SUPPORTED_LAN_VERSIONS = ("3.3", "3.4")
 EVENT_CODES = ("movement_detect_pic", "decibel_upload", "baby_cry_upload")
 
@@ -147,16 +149,19 @@ class LanSignaling:
             await self.send(10, {"gwId": cid, "devId": cid})
 
     async def send(self, cmd: int, body: dict | bytes | None = None) -> None:
-        async with self._send_lock:
-            if self.writer is None:
-                raise ConnectionError("LAN signaling inactive")
-            self.seq = (self.seq + 1) & 0xFFFFFFFF
-            try:
-                self.writer.write(pack_signal(self.session_key, self.seq, cmd, body, version=self.version))
-                await self.writer.drain()
-            except OSError:
-                self.failed.set()
-                raise
+        try:
+            async with asyncio.timeout(SIGNAL_WRITE_TIMEOUT):
+                async with self._send_lock:
+                    if self.writer is None or self.failed.is_set():
+                        raise ConnectionError("LAN signaling inactive")
+                    self.seq = (self.seq + 1) & 0xFFFFFFFF
+                    self.writer.write(pack_signal(self.session_key, self.seq, cmd, body, version=self.version))
+                    await self.writer.drain()
+        except (OSError, TimeoutError):
+            self.failed.set()
+            if self.writer is not None and self.writer.transport is not None:
+                self.writer.transport.abort()
+            raise
 
     async def _read_signals(self) -> None:
         scalar_ids = {
@@ -207,20 +212,16 @@ class LanSignaling:
             type(value) in (bool, int, float) or (isinstance(value, str) and len(value) <= 256)
         ):
             raise ValueError("Invalid local command")
-        event_ids = {
-            str(dp["id"]) for dp in self.local.get("schema", [])
-            if dp.get("code") in EVENT_CODES
-        }
         preserved: list[dict] = []
         while not self.reports.empty():
             report = self.reports.get_nowait()
             if isinstance(report, dict):
-                events = {key: val for key, val in report.items() if key in event_ids}
-                if events:
-                    preserved.append(events)
-        for events in preserved:
+                remaining = {key: val for key, val in report.items() if key != index}
+                if remaining:
+                    preserved.append(remaining)
+        for report in preserved:
             if not self.reports.full():
-                self.reports.put_nowait(events)
+                self.reports.put_nowait(report)
         if self.version == "3.4":
             await self.send(13, {"protocol": 5, "t": int(time.time()), "data": {"dps": {index: value}}})
         else:
@@ -230,16 +231,21 @@ class LanSignaling:
             })
 
     async def close(self) -> None:
+        self.failed.set()
         tasks = list(self.tasks)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        if self.writer:
-            self.writer.close()
-            with suppress(OSError):
-                await self.writer.wait_closed()
+        if self.writer is not None:
+            writer = self.writer
+            writer.close()
+            try:
+                async with asyncio.timeout(SIGNAL_CLOSE_TIMEOUT):
+                    await writer.wait_closed()
+            except (OSError, TimeoutError):
+                if writer.transport is not None:
+                    writer.transport.abort()
             self.writer = None
-        self.failed.set()
         if not self.signals.full():
             self.signals.put_nowait(None)
 

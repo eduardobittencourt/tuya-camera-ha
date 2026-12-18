@@ -35,6 +35,8 @@ def _compatible_vui(bits: _Bits) -> bool:
     if not bits.read(1):
         return False
     tick, scale = bits.read(32), bits.read(32)
+    # Tuya VFR 720p cameras set fixed_frame_rate_flag=0 while advertising a
+    # nominal <=30 fps timebase and VCL HRD bounds well within Level 3.1.
     bits.read(1)  # fixed_frame_rate_flag
     if not tick or not 0 < scale <= 60 * tick:
         return False
