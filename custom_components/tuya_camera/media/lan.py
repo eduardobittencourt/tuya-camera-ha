@@ -342,7 +342,6 @@ class LanSession(asyncio.DatagramProtocol):
     def _done(self, task: asyncio.Task) -> None:
         if not task.cancelled() and task.exception() is not None:
             self.failed.set()
-            self.dp_reply_event.set()
             if not self.signals.full():
                 self.signals.put_nowait(None)
 

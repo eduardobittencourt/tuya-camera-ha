@@ -675,3 +675,66 @@ async def test_runtime_marks_delayed_initial_report_and_retires_unresponsive_idl
         assert "cam34" not in runtime.signalings
     finally:
         await runtime.stop()
+
+
+async def test_media_stall_notifies_signal_waiters():
+    session = LanSession({"local": {"host": "192.168.0.2", "local_key": KEY.decode()}}, "test", Mock())
+    task = asyncio.get_running_loop().create_future()
+    task.set_exception(TimeoutError())
+    session._done(task)
+    assert session.failed.is_set()
+    assert session.signals.get_nowait() is None
+    assert not session.signaling.dp_reply_event.is_set()
+
+
+async def test_standby_command_after_cloud_wake_without_lan_video():
+    runtime = MediaRuntime(AsyncMock(), entry_data(LOGIN), Mock(), Mock())
+    camera = {"camera_id": "cam", "local": {"version": "3.4", "host": "192.168.0.2"}}
+    factory = AsyncMock(side_effect=AssertionError("No LAN playback for a setting"))
+    runtime.media["cam"] = MediaSource(factory, Mock(), Mock())
+    asleep, awake, wake = AsyncMock(), AsyncMock(), AsyncMock()
+    asleep.connect.side_effect = OSError()
+    awake.failed = asyncio.Event()
+    awake.initial_report = asyncio.Event()
+    awake.initial_report.set()
+    awake.values = {"101": True}
+    awake.reports = asyncio.Queue()
+    wake.first_video = asyncio.Event()
+    wake.first_video.set()
+    ready, activity = asyncio.Event(), Mock()
+    with patch("custom_components.tuya_camera.media.runtime.resolve_host", return_value="192.168.0.2"), \
+         patch("custom_components.tuya_camera.media.runtime.LanSignaling", side_effect=[asleep, awake]), \
+         patch("custom_components.tuya_camera.media.runtime.CloudSession", return_value=wake):
+        task = asyncio.create_task(runtime.battery_control(camera, activity, ready.set))
+        try:
+            await asyncio.wait_for(ready.wait(), 2)
+            assert await runtime.local_request("cam", "status") == {"dps": {"101": True}}
+            await runtime.local_request("cam", "set", index="101", value=False)
+            awake.set_dp.assert_awaited_once_with("101", False)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    factory.assert_not_awaited()
+    asleep.close.assert_awaited_once()
+    awake.close.assert_awaited_once()
+    wake.close.assert_awaited_once()
+    activity.assert_called_with(False)
+    assert not runtime.command_signalings
+    assert not runtime.media["cam"].lock.locked()
+
+
+async def test_battery_control_reuses_playback_socket():
+    runtime = MediaRuntime(AsyncMock(), entry_data(LOGIN), Mock(), Mock())
+    source = runtime.media["cam"] = MediaSource(AsyncMock(), Mock(), Mock())
+    source.session = LanSession({"local": {"host": "192.168.0.2", "local_key": KEY.decode()}}, "test", Mock())
+    source.session.set_dp = AsyncMock()
+    ready = asyncio.Event()
+    task = asyncio.create_task(runtime.battery_control({"camera_id": "cam"}, Mock(), ready.set))
+    try:
+        await asyncio.wait_for(ready.wait(), 2)
+        await runtime.local_request("cam", "set", index="101", value=True)
+        source.session.set_dp.assert_awaited_once_with("101", True)
+    finally:
+        source.session.failed.set()
+        await asyncio.wait_for(task, 2)
+    assert not source.lock.locked()

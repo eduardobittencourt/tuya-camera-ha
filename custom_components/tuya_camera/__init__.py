@@ -5,6 +5,7 @@ import asyncio
 import logging
 import shutil
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
@@ -114,8 +115,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await relay.start()
             runtime.relays[camera_id] = relay
         entry.runtime_data = runtime
-        for camera_id, local in runtime.local_cameras.items():
-            local.wake_media = runtime.relays[camera_id].control_session
+        for camera in entry.data[CONF_CAMERAS]:
+            camera_id = camera["camera_id"]
+            local = runtime.local_cameras[camera_id]
+            if local.media_client and local.on_demand and camera["local"].get("version") == "3.4":
+                local.wake_media = partial(media.battery_control, camera, local.media_activity)
+            else:
+                local.wake_media = runtime.relays[camera_id].control_session
             await local.start()
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         if not entry.data.get("confirmed_entities_policy"):

@@ -279,7 +279,7 @@ async def test_lan_signaling_unsolicited_report_does_not_consume_initial_status_
 
     for report in ((first, first_initial), (second, second_initial), (third, third_initial)):
         signaling.reports.put_nowait(report)
-    runtime = Mock(media={}, persistent_cameras={"cam34"}, signalings={"cam34": signaling})
+    runtime = Mock(media={}, command_signalings={}, persistent_cameras={"cam34"}, signalings={"cam34": signaling})
     runtime.ensure_signaling = AsyncMock(return_value=signaling)
     assert await MediaRuntime.local_request(runtime, "cam34", "status") == {"dps": second}
     assert await MediaRuntime.local_request(runtime, "cam34", "receive") == {"dps": third}
