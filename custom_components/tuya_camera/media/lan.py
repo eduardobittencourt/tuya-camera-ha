@@ -207,8 +207,20 @@ class LanSignaling:
             type(value) in (bool, int, float) or (isinstance(value, str) and len(value) <= 256)
         ):
             raise ValueError("Invalid local command")
+        event_ids = {
+            str(dp["id"]) for dp in self.local.get("schema", [])
+            if dp.get("code") in EVENT_CODES
+        }
+        preserved: list[dict] = []
         while not self.reports.empty():
-            self.reports.get_nowait()
+            report = self.reports.get_nowait()
+            if isinstance(report, dict):
+                events = {key: val for key, val in report.items() if key in event_ids}
+                if events:
+                    preserved.append(events)
+        for events in preserved:
+            if not self.reports.full():
+                self.reports.put_nowait(events)
         if self.version == "3.4":
             await self.send(13, {"protocol": 5, "t": int(time.time()), "data": {"dps": {index: value}}})
         else:

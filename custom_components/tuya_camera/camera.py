@@ -79,14 +79,6 @@ class TuyaCamera(Camera):
     async def stream_source(self) -> str | None:
         if not self.available:
             return None
-        source = self._runtime.media.sources.get(self._camera_id, {})
-        if (
-            source.get("transport") == "lan"
-            and source.get("persistent")
-            and not source.get("hevc")
-            and source.get("audio_codec", "").startswith(("PCMU/", "PCMA/"))
-        ):
-            return self._runtime.media.source_url(self._camera_id)
         return self._runtime.relays[self._camera_id].url
 
     async def async_camera_image(self, width=None, height=None) -> bytes | None:

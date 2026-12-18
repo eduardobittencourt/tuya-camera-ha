@@ -1,11 +1,17 @@
 """Numeric camera controls with schema-derived limits, scale and step."""
-from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
+from homeassistant.components.number import NumberDeviceClass, NumberMode, RestoreNumber
 from homeassistant.const import UnitOfTemperature
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 
 from .const import CONF_CAMERAS
-from .entity import NUMBERS, LocalEntity, async_setup_confirmed_entities, supported
+from .entity import (
+    NUMBERS,
+    LocalEntity,
+    async_setup_confirmed_entities,
+    restored_temperature_value,
+    supported,
+)
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -17,7 +23,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     ])
 
 
-class CameraNumber(LocalEntity, NumberEntity):
+class CameraNumber(LocalEntity, RestoreNumber):
     _attr_entity_category = EntityCategory.CONFIG
     _attr_mode = NumberMode.BOX
 
@@ -31,7 +37,7 @@ class CameraNumber(LocalEntity, NumberEntity):
         self._attr_native_unit_of_measurement = prop.get("unit") or None
         if code in ("temp_min_cvalue", "temp_max_cvalue"):
             self._attr_device_class = NumberDeviceClass.TEMPERATURE
-            self._attr_native_unit_of_measurement = prop.get("unit") or UnitOfTemperature.CELSIUS
+            self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
 
     @property
     def native_value(self) -> float | None:
@@ -43,6 +49,11 @@ class CameraNumber(LocalEntity, NumberEntity):
         if abs(raw - round(raw)) > 1e-6:
             raise HomeAssistantError("Invalid camera value")
         await self.local.write(self.code, round(raw))
+
+    def restored_state_value(self, state, extra_data=None):
+        if self.device_class == NumberDeviceClass.TEMPERATURE:
+            return restored_temperature_value(state, extra_data, self.native_unit_of_measurement, self._factor)
+        return self.restored_value(state.state)
 
     def restored_value(self, value: str):
         return float(value) * self._factor

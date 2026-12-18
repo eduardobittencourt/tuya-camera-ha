@@ -17,7 +17,7 @@ from custom_components.tuya_camera.media.crypto import (
     unpack_signal_bytes,
 )
 from custom_components.tuya_camera.media.kcp import HEADER, KCP
-from custom_components.tuya_camera.media.lan import LanSession
+from custom_components.tuya_camera.media.lan import LanSession, LanSignaling
 from custom_components.tuya_camera.media.rtsp import MediaSource
 
 KEY = b"0123456789abcdef"
@@ -75,6 +75,10 @@ def test_native_34_signal_layout_and_corruption():
     assert unpack_signal(KEY, response, version="3.4") == (13, {"protocol": 5, "data": {"dps": {"101": True}}})
     raw_frame = pack_signal(KEY, 3, 3, b"0123456789abcdef", version="3.4")
     assert unpack_signal_bytes(KEY, raw_frame, version="3.4") == (3, b"0123456789abcdef")
+    # A cmd=4 handshake nonce starting with b"3.4" must keep all 48 raw bytes intact.
+    handshake_payload = b"3.4" + bytes(range(13)) + hmac.digest(KEY, b"0123456789abcdef", hashlib.sha256)
+    handshake_frame = pack_signal(KEY, 4, 4, handshake_payload, version="3.4")
+    assert unpack_signal_bytes(KEY, handshake_frame, version="3.4") == (4, handshake_payload)
     assert len(encrypt_raw(KEY, b"0123456789abcdef")) == 16
     with pytest.raises(ValueError, match="raw block"):
         encrypt_raw(KEY, b"short")
@@ -120,6 +124,33 @@ def test_lan_media_uses_camera_capture_timestamp_ms_for_video_bursts():
         sub = struct.pack("<II", 0, 0)
         session._media(seal(KEY, header + sub + b"\x41\x9a\x00"))
     assert [pkt[2] for pkt in received] == [0, 11250, 22500]
+
+
+async def test_lan_signaling_set_dp_preserves_queued_event_reports():
+    from unittest.mock import AsyncMock
+
+    camera = {
+        "camera_id": "cam34",
+        "local": {
+            "host": "192.168.0.50",
+            "version": "3.4",
+            "local_key": KEY.decode(),
+            "schema": [
+                {"id": 101, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}},
+                {"id": 237, "code": "baby_cry_upload", "mode": "ro", "property": {"type": "string"}},
+            ],
+        },
+    }
+    signaling = LanSignaling(camera, "uid")
+    signaling.send = AsyncMock()
+    signaling.reports.put_nowait({"101": True})
+    signaling.reports.put_nowait({"101": False, "237": "cry-fingerprint"})
+
+    await signaling.set_dp("101", False)
+
+    signaling.send.assert_awaited_once()
+    assert signaling.reports.qsize() == 1
+    assert signaling.reports.get_nowait() == {"237": "cry-fingerprint"}
 
 
 def test_rtsp_sdp_includes_sprop_parameter_sets_when_sps_pps_present():

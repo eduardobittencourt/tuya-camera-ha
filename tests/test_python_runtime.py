@@ -442,7 +442,7 @@ async def test_runtime_selects_lan_for_34_wired_camera_offline_and_reuses_signal
     assert not runtime.signalings
 
 
-async def test_camera_stream_source_uses_direct_rtsp_only_for_persistent_lan_webrtc_audio():
+async def test_camera_stream_source_keeps_aac_relay_for_ha_hls_compatibility():
     from custom_components.tuya_camera.camera import TuyaCamera
 
     entry = Mock()
@@ -455,11 +455,93 @@ async def test_camera_stream_source_uses_direct_rtsp_only_for_persistent_lan_web
     entry.runtime_data = runtime
     camera = TuyaCamera(entry, {"camera_id": "cam", "camera_name": "Baby"})
 
-    runtime.media.sources = {"cam": {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "PCMU/8000/1"}}
-    assert await camera.stream_source() == "rtsp://127.0.0.1:9999/cam"
+    for source in (
+        {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "PCMU/8000/1"},
+        {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "PCMA/8000/1"},
+        {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "L16/8000/1"},
+        {"transport": "lan", "persistent": False, "hevc": False, "audio_codec": "PCMU/8000/1"},
+    ):
+        runtime.media.sources = {"cam": source}
+        assert await camera.stream_source() == "http://127.0.0.1:8888/cam.ts"
 
-    runtime.media.sources = {"cam": {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "L16/8000/1"}}
-    assert await camera.stream_source() == "http://127.0.0.1:8888/cam.ts"
 
-    runtime.media.sources = {"cam": {"transport": "lan", "persistent": False, "hevc": False, "audio_codec": "PCMU/8000/1"}}
-    assert await camera.stream_source() == "http://127.0.0.1:8888/cam.ts"
+async def test_runtime_invalidates_shared_signaling_on_startup_timeout_and_suppresses_refresh(socket_enabled):
+    data = entry_data(LOGIN)
+    data["cameras"] = [{
+        "camera_id": "cam34",
+        "camera_name": "Baby Monitor",
+        "local": {
+            "host": "192.168.0.50",
+            "version": "3.4",
+            "local_key": KEY.decode(),
+            "media_password": "secret",
+            "schema": [
+                {"id": 101, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}},
+            ],
+        },
+    }]
+    runtime = MediaRuntime(AsyncMock(), data, Mock(), Mock())
+    await runtime.start()
+    try:
+        stale_signaling = AsyncMock()
+        stale_signaling.host = "192.168.0.50"
+        stale_signaling.failed = asyncio.Event()
+        stale_signaling.initial_report = asyncio.Event()
+        stale_signaling.initial_report.set()
+        stale_signaling.values = {"101": True}
+
+        fresh_signaling = AsyncMock()
+        fresh_signaling.host = "192.168.0.50"
+        fresh_signaling.failed = asyncio.Event()
+        fresh_signaling.initial_report = asyncio.Event()
+        fresh_signaling.initial_report.set()
+        fresh_signaling.values = {"101": True}
+
+        startup_entered = asyncio.Event()
+        release_startup = asyncio.Event()
+
+        async def slow_timeout():
+            startup_entered.set()
+            await release_startup.wait()
+            raise TimeoutError("no answer")
+
+        failing_session = AsyncMock()
+        failing_session.failed = asyncio.Event()
+        failing_session.start.side_effect = slow_timeout
+
+        healthy_session = AsyncMock()
+        healthy_session.failed = asyncio.Event()
+
+        with patch("custom_components.tuya_camera.media.runtime.LanSignaling",
+                   side_effect=[stale_signaling, fresh_signaling]) as sig_ctor, \
+             patch("custom_components.tuya_camera.media.runtime.resolve_host", return_value="192.168.0.50"), \
+             patch("custom_components.tuya_camera.media.runtime.LanSession",
+                   side_effect=[failing_session, healthy_session]) as sess_ctor:
+            open_task = asyncio.create_task(runtime._open(data["cameras"][0], True, Mock()))
+            try:
+                await asyncio.wait_for(startup_entered.wait(), 2)
+                # Refresh must be suppressed while media startup is already in flight.
+                assert await runtime.local_request("cam34", "refresh") == {"dps": {}}
+                stale_signaling.query_dps.assert_not_awaited()
+            finally:
+                release_startup.set()
+            with pytest.raises(MediaError):
+                await open_task
+
+            failing_session.close.assert_awaited_once()
+            stale_signaling.close.assert_awaited_once()
+            assert "cam34" not in runtime.signalings
+
+            # Next open reconnects with fresh shared signaling instead of reusing the dead socket.
+            opened = await runtime._open(data["cameras"][0], True, Mock())
+            assert opened is healthy_session
+            assert sig_ctor.call_count == 2
+            assert sess_ctor.call_args.kwargs["signaling"] is fresh_signaling
+            assert runtime.signalings["cam34"] is fresh_signaling
+
+            # Once startup finished with no published session in MediaSource, idle refresh works again.
+            assert await runtime.local_request("cam34", "refresh") == {"dps": {}}
+            fresh_signaling.query_dps.assert_awaited_once()
+    finally:
+        await runtime.stop()
+    fresh_signaling.close.assert_awaited_once()

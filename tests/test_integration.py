@@ -226,7 +226,7 @@ async def test_environment_cry_lullaby_and_ptz_entities_are_schema_driven(hass, 
             {"id": 119, "code": "ptz_control", "mode": "rw",
              "property": {"type": "enum", "range": ["0", "2", "4", "6"]}},
             {"id": 142, "code": "sensor_temperature", "mode": "ro",
-             "property": {"type": "value", "min": -30, "max": 50, "scale": 0, "step": 1, "unit": ""}},
+             "property": {"type": "value", "min": -30, "max": 50, "scale": 0, "step": 1, "unit": "℃"}},
             {"id": 143, "code": "sensor_humidity", "mode": "ro",
              "property": {"type": "value", "min": 0, "max": 100, "scale": 0, "step": 1}},
             {"id": 167, "code": "cry_detection_switch", "mode": "rw", "property": {"type": "bool"}},
@@ -239,9 +239,9 @@ async def test_environment_cry_lullaby_and_ptz_entities_are_schema_driven(hass, 
             {"id": 237, "code": "baby_cry_upload", "mode": "ro", "property": {"type": "string", "maxlen": 255}},
             {"id": 239, "code": "temp_min_switch", "mode": "rw", "property": {"type": "bool"}},
             {"id": 240, "code": "temp_max_cvalue", "mode": "rw",
-             "property": {"type": "value", "min": 0, "max": 50, "scale": 0, "step": 1, "unit": ""}},
+             "property": {"type": "value", "min": 0, "max": 50, "scale": 0, "step": 1, "unit": "℃"}},
             {"id": 241, "code": "temp_min_cvalue", "mode": "rw",
-             "property": {"type": "value", "min": 0, "max": 50, "scale": 0, "step": 1, "unit": ""}},
+             "property": {"type": "value", "min": 0, "max": 50, "scale": 0, "step": 1, "unit": "℃"}},
             {"id": 243, "code": "temp_max_switch", "mode": "rw", "property": {"type": "bool"}},
             {"id": 251, "code": "crying_trans_phase", "mode": "rw",
              "property": {"type": "enum", "range": ["1", "2", "3"]}},
@@ -280,8 +280,10 @@ async def test_environment_cry_lullaby_and_ptz_entities_are_schema_driven(hass, 
 
         temp = next(s for s in hass.states.async_all("sensor") if s.attributes.get("device_class") == "temperature")
         hum = next(s for s in hass.states.async_all("sensor") if s.attributes.get("device_class") == "humidity")
-        assert float(temp.state) == 22.0 and temp.attributes["unit_of_measurement"] == "°C"
-        assert float(hum.state) == 66.0 and hum.attributes["unit_of_measurement"] == "%"
+        assert float(temp.state) == 22.0
+        assert temp.attributes["unit_of_measurement"] == "°C"
+        assert float(hum.state) == 66.0
+        assert hum.attributes["unit_of_measurement"] == "%"
 
         numbers = hass.states.async_all("number")
         assert len(numbers) == 2
@@ -307,5 +309,86 @@ async def test_environment_cry_lullaby_and_ptz_entities_are_schema_driven(hass, 
         assert device.set_value.call_args_list[-2].args == ("119", "0")
         assert device.set_value.call_args_list[-1].args == ("116", True)
         assert local.connected  # Stateless PTZ must not disconnect the LAN socket.
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+async def test_fahrenheit_restart_restores_temperature_sensor_and_thresholds_in_native_celsius(hass, socket_enabled):
+    from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
+
+    hass.config.units = US_CUSTOMARY_SYSTEM
+    data = entry_data(LOGIN)
+    data["cameras"] = [data["cameras"][0]]
+    data["cameras"][0]["local"] = {
+        "local_key": KEY,
+        "schema": [
+            {"id": 145, "code": "wireless_electricity", "mode": "ro",
+             "property": {"type": "value", "min": 0, "max": 100, "scale": 0, "step": 1, "unit": "%"}},
+            {"id": 142, "code": "sensor_temperature", "mode": "ro",
+             "property": {"type": "value", "min": -300, "max": 500, "scale": 1, "step": 1, "unit": "℃"}},
+            {"id": 240, "code": "temp_max_cvalue", "mode": "rw",
+             "property": {"type": "value", "min": 0, "max": 50, "scale": 0, "step": 1, "unit": "℃"}},
+            {"id": 241, "code": "temp_min_cvalue", "mode": "rw",
+             "property": {"type": "value", "min": 0, "max": 50, "scale": 0, "step": 1, "unit": "℃"}},
+        ],
+    }
+    entry = MockConfigEntry(domain=DOMAIN, version=2, unique_id="account_f", data=data)
+    entry.add_to_hass(hass)
+    camera_id = data["cameras"][0]["camera_id"]
+    bridge = AsyncMock()
+    bridge.ready, bridge.auth_required, bridge.camera_status = True, False, {}
+    bridge.sources = {camera_id: {"hevc": False}}
+    bridge.source_url.side_effect = lambda cid: f"rtsp://127.0.0.1:1234/{cid}"
+    simulate_idle = False
+
+    async def start(local):
+        if simulate_idle:
+            local.status = "standby"
+            return
+        local.connected, local.status = True, "connected"
+        local._ready.set()
+        local._apply({"dps": {"145": 80, "142": 200, "240": 30, "241": 0}})
+
+    with patch.object(FFmpegManager, "async_get_version", return_value=("7.0.2", 7)), \
+         patch("custom_components.tuya_camera.MediaRuntime", return_value=bridge), \
+         patch("custom_components.tuya_camera.lan.LocalCamera.start", start):
+        assert await async_setup_component(hass, "ffmpeg", {})
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        temp = next(s for s in hass.states.async_all("sensor") if s.attributes.get("device_class") == "temperature")
+        numbers = {s.entity_id: s for s in hass.states.async_all("number")}
+        low = next(s for eid, s in numbers.items() if "low_temperature" in eid)
+        high = next(s for eid, s in numbers.items() if "high_temperature" in eid)
+        assert float(temp.state) == pytest.approx(68.0)
+        assert temp.attributes["unit_of_measurement"] == "°F"
+        assert float(low.state) == pytest.approx(32.0)
+        assert low.attributes["unit_of_measurement"] == "°F"
+        assert float(high.state) == pytest.approx(86.0)
+        assert high.attributes["unit_of_measurement"] == "°F"
+
+        last_observed = entry.runtime_data.local_cameras[camera_id].observed_at["sensor_temperature"]
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+        simulate_idle = True
+        # Exercise both display-unit fallback (extra_data=None) and RestoreNumber extra_data.
+        mock_restore_cache_with_extra_data(hass, [
+            (State(temp.entity_id, "68.0", {"unit_of_measurement": "°F", "last_observed": last_observed}), None),
+            (State(low.entity_id, "32.0", {"unit_of_measurement": "°F", "last_observed": last_observed}), None),
+            (State(high.entity_id, "86.0", {"unit_of_measurement": "°F", "last_observed": last_observed}),
+             {"native_max_value": 50.0, "native_min_value": 0.0, "native_step": 1.0,
+              "native_unit_of_measurement": "°C", "native_value": 30.0}),
+        ])
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        local = entry.runtime_data.local_cameras[camera_id]
+        assert local.values["sensor_temperature"] == 200
+        assert local.values["temp_min_cvalue"] == 0
+        assert local.values["temp_max_cvalue"] == 30
+        assert float(hass.states.get(temp.entity_id).state) == pytest.approx(68.0)
+        assert float(hass.states.get(low.entity_id).state) == pytest.approx(32.0)
+        assert float(hass.states.get(high.entity_id).state) == pytest.approx(86.0)
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()

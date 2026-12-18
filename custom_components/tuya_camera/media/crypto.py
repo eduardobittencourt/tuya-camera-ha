@@ -79,14 +79,14 @@ def unpack_signal_bytes(key: bytes, frame: bytes, *, version: str = "3.4") -> tu
     if not body:
         return cmd, b""
     plain = decrypt(key, body)
-    if plain.startswith(b"3.4"):
-        plain = plain[15:]
     return cmd, plain
 
 
 def unpack_signal(key: bytes, frame: bytes, *, version: str = "3.3") -> tuple[int, dict]:
     if version == "3.4":
         cmd, plain = unpack_signal_bytes(key, frame, version="3.4")
+        if plain.startswith(b"3.4"):
+            plain = plain[15:]
         if not plain:
             return cmd, {}
         try:

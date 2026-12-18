@@ -25,6 +25,7 @@ class MediaRuntime:
         self.persistent_cameras: dict[str, dict] = {}
         self.signalings: dict[str, LanSignaling] = {}
         self._signaling_locks: dict[str, asyncio.Lock] = {}
+        self._starting_media: dict[str, int] = {}
         self.server = None
         self.configs = {}
         self.account = CloudAccount(session, data, self._reauth)
@@ -103,6 +104,13 @@ class MediaRuntime:
             self.signalings[camera_id] = signaling
             return signaling
 
+    async def _invalidate_signaling(self, camera_id: str, signaling: LanSignaling) -> None:
+        lock = self._signaling_locks.setdefault(camera_id, asyncio.Lock())
+        async with lock:
+            if self.signalings.get(camera_id) is signaling:
+                self.signalings.pop(camera_id, None)
+            await signaling.close()
+
     def _audio_codec_detected(self, camera_id: str, codec: str) -> None:
         source = self.sources.get(camera_id)
         if source is None or source.get("audio_codec") == codec:
@@ -120,7 +128,9 @@ class MediaRuntime:
     async def _open(self, camera, lan, packet):
         cid = camera["camera_id"]
         session = None
+        signaling = None
         broker = wake = None
+        self._starting_media[cid] = self._starting_media.get(cid, 0) + 1
         try:
             async with asyncio.timeout(65):
                 if lan and cid in self.persistent_cameras:
@@ -185,11 +195,18 @@ class MediaRuntime:
         except BaseException as err:
             if session:
                 await session.close()
+            if signaling is not None and not isinstance(err, asyncio.CancelledError):
+                await self._invalidate_signaling(cid, signaling)
             self.state(cid, "error")
             if isinstance(err, (asyncio.CancelledError, MediaAuthenticationError)):
                 raise
             raise MediaError("The camera media connection failed") from None
         finally:
+            remaining = self._starting_media.get(cid, 0) - 1
+            if remaining > 0:
+                self._starting_media[cid] = remaining
+            else:
+                self._starting_media.pop(cid, None)
             if wake:
                 await wake.close()
             if broker:
@@ -199,7 +216,9 @@ class MediaRuntime:
     async def local_request(self, camera_id, operation, **payload):
         source = self.media.get(camera_id)
         session = source.session if source else None
-        active_session = session if isinstance(session, LanSession) and not session.failed.is_set() else None
+        active_session = (
+            session if session is not None and isinstance(session, LanSession) and not session.failed.is_set() else None
+        )
         if operation == "stats":
             if active_session is None:
                 raise MediaError("Local media is inactive")
@@ -209,7 +228,7 @@ class MediaRuntime:
             if operation == "status":
                 try:
                     target = await self.ensure_signaling(camera_id)
-                except (OSError, ValueError, ConnectionError, TimeoutError):
+                except (OSError, ValueError):
                     raise MediaError("Local signaling is unavailable") from None
             else:
                 existing = self.signalings.get(camera_id)
@@ -220,7 +239,7 @@ class MediaRuntime:
         if operation == "status":
             return {"dps": dict(target.values)}
         if operation == "refresh":
-            if active_session is None:
+            if active_session is None and not self._starting_media.get(camera_id):
                 await target.query_dps()
             return {"dps": {}}
         if operation == "receive":

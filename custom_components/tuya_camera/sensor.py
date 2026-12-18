@@ -4,7 +4,7 @@ from homeassistant.const import PERCENTAGE, UnitOfTemperature
 from homeassistant.helpers.entity import EntityCategory
 
 from .const import CONF_CAMERAS
-from .entity import SENSORS, LocalEntity, async_setup_confirmed_entities
+from .entity import SENSORS, LocalEntity, async_setup_confirmed_entities, restored_temperature_value
 
 
 async def async_setup_entry(hass, entry, async_add_entities):
@@ -32,12 +32,12 @@ class CameraSensor(LocalEntity, RestoreSensor):
             self._attr_entity_category = None
             self._attr_device_class = SensorDeviceClass.TEMPERATURE
             self._attr_state_class = SensorStateClass.MEASUREMENT
-            self._attr_native_unit_of_measurement = prop.get("unit") or UnitOfTemperature.CELSIUS
+            self._attr_native_unit_of_measurement = UnitOfTemperature.CELSIUS
         elif code == "sensor_humidity":
             self._attr_entity_category = None
             self._attr_device_class = SensorDeviceClass.HUMIDITY
             self._attr_state_class = SensorStateClass.MEASUREMENT
-            self._attr_native_unit_of_measurement = prop.get("unit") or PERCENTAGE
+            self._attr_native_unit_of_measurement = PERCENTAGE
 
     @property
     def native_value(self):
@@ -45,6 +45,11 @@ class CameraSensor(LocalEntity, RestoreSensor):
         if isinstance(value, (int, float)) and not isinstance(value, bool):
             return value / self._factor
         return value
+
+    def restored_state_value(self, state, extra_data=None):
+        if self.device_class == SensorDeviceClass.TEMPERATURE:
+            return restored_temperature_value(state, extra_data, self.native_unit_of_measurement, self._factor)
+        return self.restored_value(state.state)
 
     def restored_value(self, value: str):
         if self.local.schema[self.code]["property"]["type"] == "enum":
