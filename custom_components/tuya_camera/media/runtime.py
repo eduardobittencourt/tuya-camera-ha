@@ -264,7 +264,13 @@ class MediaRuntime:
                                 await reply_event.wait()
                                 reply_event.clear()
                             replied = getattr(target, "dp_replies", 0) > before and not target.failed.is_set()
-                    if replied:
+                    current_session = source.session if source else None
+                    media_busy = bool(self._starting_media.get(camera_id)) or (
+                        current_session is not None
+                        and isinstance(current_session, LanSession)
+                        and not current_session.failed.is_set()
+                    )
+                    if replied or media_busy:
                         self._missed_refreshes.pop(camera_id, None)
                     else:
                         missed = self._missed_refreshes.get(camera_id, 0) + 1

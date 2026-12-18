@@ -658,7 +658,16 @@ async def test_runtime_marks_delayed_initial_report_and_retires_unresponsive_idl
 
             # A DP reply (even with unchanged values) counts as healthy.
             assert await runtime.local_request("cam34", "refresh") == {"dps": {}}
-            # Consecutive missed idle refreshes retire the dead signaling connection.
+            # First missed refresh increments miss counter without closing.
+            assert await runtime.local_request("cam34", "refresh") == {"dps": {}}
+            # If media starts during a missed refresh wait, signaling must NOT be invalidated.
+            refresh_task = asyncio.create_task(runtime.local_request("cam34", "refresh"))
+            await asyncio.sleep(0.01)
+            runtime._starting_media["cam34"] = 1
+            assert await refresh_task == {"dps": {}}
+            runtime._starting_media.pop("cam34", None)
+            signaling.close.assert_not_awaited()
+            # Two consecutive idle misses retire the dead signaling connection.
             assert await runtime.local_request("cam34", "refresh") == {"dps": {}}
             with pytest.raises(MediaError, match="timed out"):
                 await runtime.local_request("cam34", "refresh")

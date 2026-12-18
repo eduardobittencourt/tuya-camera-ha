@@ -128,6 +128,13 @@ def test_open_media_packet_skips_rtp_csrc_extension_and_padding():
     assert open_media_packet(KEY, seal(KEY, header + sub)) == (0x10005, payload, 0, 0)
 
 
+def test_open_media_packet_preserves_legacy_long_audio_header_with_high_timestamp():
+    payload = bytes(range(256)) + b"\xff"
+    header = struct.pack("<I", 0x10005) + bytes(28)
+    sub = struct.pack("<IQI", len(payload) + 12, 0x1_0000_00A0, 0)
+    assert open_media_packet(KEY, seal(KEY, header + sub + payload)) == (0x10005, payload, None, 0)
+
+
 def test_lan_media_uses_camera_capture_timestamp_ms_for_video_bursts():
     received = []
     session = LanSession({"local": {"host": "192.168.0.2", "local_key": KEY.decode()}}, "test", lambda *a: received.append(a))

@@ -261,6 +261,8 @@ class LocalCamera:
         """Never retain raw alarm packets, images, URLs or unknown DPs."""
         if not isinstance(response, dict) or response.get("Err") or response.get("Error"):
             return False
+        if response.get("initial"):
+            live = False
         dps = response.get("dps")
         if not isinstance(dps, dict):
             return False

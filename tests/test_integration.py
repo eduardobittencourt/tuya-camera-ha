@@ -478,3 +478,33 @@ async def test_cry_pulse_expires_independently_of_lan_lock(hass, monkeypatch):
         await asyncio.sleep(0.05)
         assert local.cry is False
     await local._close()
+
+
+async def test_delayed_initial_report_during_write_confirmation_does_not_pulse_cry(hass):
+    from custom_components.tuya_camera.lan import LocalCamera
+
+    camera = {
+        "camera_id": "write_cry",
+        "camera_name": "Baby",
+        "local": {
+            "local_key": KEY,
+            "schema": [
+                {"id": 101, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}},
+                {"id": 237, "code": "baby_cry_upload", "mode": "ro", "property": {"type": "string"}},
+            ],
+        },
+    }
+    local = LocalCamera(hass, "entry_wc", camera)
+    device = MagicMock()
+    device.set_value.return_value = {}
+    device.receive.side_effect = [{"dps": {"101": True, "237": "cached-cry"}, "initial": True}]
+    local._device = device
+    local.media_client = object()
+    local.connected = True
+    local._ready.set()
+
+    await local.write("basic_indicator", True)
+
+    assert local.values["basic_indicator"] is True
+    assert local.cry is False
+    await local._close()
