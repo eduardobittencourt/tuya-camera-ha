@@ -247,7 +247,10 @@ class MediaRuntime:
             raise MediaError("Local media is inactive")
         if operation == "status":
             while not target.reports.empty():
-                target.reports.get_nowait()
+                item = target.reports.get_nowait()
+                if isinstance(item, tuple) and item[1]:
+                    # Leave reports after the initial reply for live delivery.
+                    return {"dps": item[0]}
             return {"dps": dict(target.values)}
         if operation == "refresh":
             if active_session is None and not self._starting_media.get(camera_id):

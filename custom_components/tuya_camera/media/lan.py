@@ -211,7 +211,8 @@ class LanSignaling:
                     self.initial_report.set()
                 if self.reports.full():
                     self.reports.get_nowait()
-                self.reports.put_nowait((safe, is_initial))
+                # Freeze the baseline before subsequent pushes update values.
+                self.reports.put_nowait((dict(self.values) if is_initial else safe, is_initial))
 
     async def _heartbeat(self) -> None:
         while True:

@@ -272,6 +272,19 @@ async def test_lan_signaling_unsolicited_report_does_not_consume_initial_status_
     assert third_initial is False
     assert second["237"] != third["237"]
 
+    # Replay the startup ordering through the runtime before the first receive.
+    from unittest.mock import AsyncMock, Mock
+
+    from custom_components.tuya_camera.media.runtime import MediaRuntime
+
+    for report in ((first, first_initial), (second, second_initial), (third, third_initial)):
+        signaling.reports.put_nowait(report)
+    runtime = Mock(media={}, persistent_cameras={"cam34"}, signalings={"cam34": signaling})
+    runtime.ensure_signaling = AsyncMock(return_value=signaling)
+    assert await MediaRuntime.local_request(runtime, "cam34", "status") == {"dps": second}
+    assert await MediaRuntime.local_request(runtime, "cam34", "receive") == {"dps": third}
+    assert signaling.reports.empty()
+
 
 async def test_lan_signaling_bounds_stalled_send_and_close(monkeypatch):
     import asyncio
