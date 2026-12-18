@@ -30,7 +30,15 @@ async def test_runtime_opens_selected_transport_and_reuses_cloud_configuration(l
     session.close.assert_not_awaited()
     if lan:
         session.connect.assert_awaited_once()
-        local.assert_called_once_with(camera, runtime.data["uid"], packet)
+        runtime.on_audio_codec = Mock()
+        callback = local.call_args.kwargs["on_audio_codec"]
+        local.assert_called_once_with(camera, runtime.data["uid"], packet, signaling=None, on_audio_codec=callback)
+        callback("PCMA/8000/1")
+        runtime.on_audio_codec.assert_called_once_with("camera", "PCMA/8000/1")
+        assert runtime.sources["camera"]["audio_codec"] == "PCMA/8000/1"
+        with patch("custom_components.tuya_camera.media.runtime.LanSession") as retry:
+            runtime._lan_session(camera, packet)
+            assert retry.call_args.args[0]["local"]["audio_codec"] == "PCMA/8000/1"
         cloud.assert_not_called()
     else:
         cloud.assert_called_once_with(runtime.account, camera, packet, {"cached": True})

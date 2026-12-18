@@ -98,6 +98,10 @@ class SyntheticCamera(asyncio.DatagramProtocol):
                     version=self.version,
                 )
                 if cmd in (10, 16):
+                    if getattr(self, "split_status", False):
+                        writer.write(pack_signal(session_key, 0, 8, {"dps": {"142": 23}}, version=self.version))
+                        await writer.drain()
+                        await asyncio.sleep(.02)
                     writer.write(pack_signal(session_key, 1, 8, {"dps": self.values}, version=self.version))
                 elif cmd == 7:
                     assert body["uid"] == "account-user"
@@ -333,6 +337,7 @@ async def test_synthetic_lan_34_camera_reuses_tcp_and_pcmu_audio(monkeypatch, so
         # Video session 2: H.264 + PCMU audio stream over the SAME TCP 6668 connection.
         assert await asyncio.to_thread(inspect, relay.url) == {"video", "audio"}
         assert camera.tcp_connections == 1
+        assert runtime.sources["synthetic34"]["audio_codec"] == "PCMU/8000/1"
         # DP write via protocol 3.4 CONTROL_NEW (cmd=13) over the shared socket.
         await runtime.local_request("synthetic34", "set", index="1", value=False)
         report = await runtime.local_request("synthetic34", "receive")
@@ -352,6 +357,7 @@ async def test_synthetic_lan_34_camera_reuses_tcp_and_pcmu_audio(monkeypatch, so
 
 async def test_idle_legacy_wired_status_and_control(monkeypatch, socket_enabled):
     camera = SyntheticCamera([])
+    camera.split_status = True
     server = await asyncio.start_server(camera.signaling, "127.0.0.1", 0)
     monkeypatch.setattr(lan, "SIGNAL_PORT", server.sockets[0].getsockname()[1])
     data = {
@@ -359,16 +365,17 @@ async def test_idle_legacy_wired_status_and_control(monkeypatch, socket_enabled)
         "sid": "s", "ecode": "e", "uid": "account-user", "partner_identity": "p", "phone_device_id": "d",
         "cameras": [{"camera_id": "legacy", "local": {
             "host": "127.0.0.1", "version": "3.3", "local_key": KEY.decode(), "media_password": "synthetic",
-            "schema": [{"id": 1, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}}],
+            "schema": [{"id": 1, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}},
+                       {"id": 142, "code": "sensor_temperature", "mode": "ro", "property": {"type": "value"}}],
         }}],
     }
     runtime = MediaRuntime(None, data, lambda: None, lambda: None)
     async with server:
         await runtime.start()
         try:
-            assert await runtime.local_request("legacy", "status") == {"dps": {"1": True}}
+            assert await runtime.local_request("legacy", "status") == {"dps": {"142": 23, "1": True}}
             assert await runtime.local_request("legacy", "set", index="1", value=False) == {"dps": {"1": False}}
-            assert await runtime.local_request("legacy", "refresh") == {"dps": {"1": False}}
+            assert await runtime.local_request("legacy", "refresh") == {"dps": {"142": 23, "1": False}}
             assert camera.tcp_connections == 3
             assert runtime.media["legacy"].session is None
             assert not runtime.signalings

@@ -15,6 +15,12 @@ login and request signing. These are interoperability formats, not general
 password-storage APIs. Changing one client algorithm does not upgrade the
 camera or service. Do not infer end-to-end confidentiality from local playback.
 
+Use legacy protocol 3.3 only on a trusted, isolated LAN. Its static device
+key and CRC framing cannot establish report freshness. Someone able to
+intercept and inject camera traffic could replay a previous state or setting
+confirmation, including during a short standby query. Avoid relying on these
+reports alone for security-sensitive automations.
+
 Diagnostics and logs must omit credentials, sessions, local keys, raw protocol
 payloads and camera identifiers. Keep HA configuration and backups private.
 See [SECURITY.md](../../SECURITY.md) for vulnerability reporting.

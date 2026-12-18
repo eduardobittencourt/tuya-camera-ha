@@ -139,6 +139,18 @@ class MediaRuntime:
     def source_url(self, camera_id):
         return f"rtsp://127.0.0.1:{self.server.port}{self.sources[camera_id]['path']}"
 
+    def _lan_session(self, camera, packet, signaling=None):
+        cid = camera["camera_id"]
+        local = dict(camera["local"])
+        if signaling is not None:
+            local["host"] = signaling.host
+        if codec := self.sources.get(cid, {}).get("audio_codec"):
+            local["audio_codec"] = codec
+        return LanSession(
+            {**camera, "local": local}, self.data["uid"], packet, signaling=signaling,
+            on_audio_codec=lambda detected: self._audio_codec_detected(cid, detected),
+        )
+
     async def _open(self, camera, lan, packet):
         cid = camera["camera_id"]
         session = None
@@ -157,25 +169,17 @@ class MediaRuntime:
                         await wake.start()
                         await asyncio.wait_for(wake.first_video.wait(), 20)
                         signaling = await self.ensure_signaling(cid)
-                    audio_codec = self.sources.get(cid, {}).get("audio_codec") or camera["local"].get("audio_codec")
-                    local_cfg = {**camera["local"], "host": signaling.host,
-                                 **({"audio_codec": audio_codec} if audio_codec else {})}
-                    camera = {**camera, "local": local_cfg}
-                    session = LanSession(
-                        camera, self.data["uid"], packet, signaling=signaling,
-                        on_audio_codec=lambda codec, cam_id=cid: self._audio_codec_detected(cam_id, codec),
-                    )
+                    session = self._lan_session(camera, packet, signaling)
                     await session.start()
                 elif lan and cid in self.command_signalings:
                     signaling = self.command_signalings[cid]
-                    resolved = {**camera, "local": {**camera["local"], "host": signaling.host}}
-                    session = LanSession(resolved, self.data["uid"], packet, signaling=signaling)
+                    session = self._lan_session(camera, packet, signaling)
                     await session.start()
                 elif lan:
                     host = await asyncio.to_thread(resolve_host, camera["local"])
                     camera = {**camera, "local": {**camera["local"], "host": host}}
                     self.state(cid, "connecting_lan")
-                    session = LanSession(camera, self.data["uid"], packet)
+                    session = self._lan_session(camera, packet)
                     try:
                         await session.connect()
                     except OSError:
@@ -186,7 +190,7 @@ class MediaRuntime:
                         await broker.wake(camera)
                         end = time.monotonic() + 12
                         while True:
-                            session = LanSession(camera, self.data["uid"], packet)
+                            session = self._lan_session(camera, packet)
                             try:
                                 await session.connect()
                                 break
@@ -197,7 +201,7 @@ class MediaRuntime:
                                     wake = CloudSession(self.account, camera, lambda *_: None)
                                     await wake.start()
                                     await asyncio.wait_for(wake.first_video.wait(), 20)
-                                    session = LanSession(camera, self.data["uid"], packet)
+                                    session = self._lan_session(camera, packet)
                                     await session.connect()
                                     await wake.close()
                                     wake = None
@@ -302,6 +306,13 @@ class MediaRuntime:
         try:
             async with asyncio.timeout(8):
                 await self._start_control(signaling)
+                # Some devices split the initial snapshot across several pushes.
+                # Drain before writing so startup reports cannot confirm a write.
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(1):
+                        while True:
+                            async with asyncio.timeout(.2):
+                                await signaling.reports.get()
                 if operation == "set":
                     index = payload["index"]
                     await signaling.set_dp(index, payload["value"])
