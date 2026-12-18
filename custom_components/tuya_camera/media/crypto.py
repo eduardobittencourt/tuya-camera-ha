@@ -24,14 +24,6 @@ def encrypt(key: bytes, data: bytes, iv: bytes | None = None) -> bytes:
     return cipher.update(padded) + cipher.finalize()
 
 
-def encrypt_raw(key: bytes, data: bytes) -> bytes:
-    """Encrypt a single AES-ECB block without PKCS7 padding (Tuya 3.4 key derivation)."""
-    if not data or len(data) % 16:
-        raise ValueError("Invalid raw block length")
-    cipher = Cipher(algorithms.AES(key), modes.ECB()).encryptor()
-    return cipher.update(data) + cipher.finalize()
-
-
 def decrypt(key: bytes, data: bytes, iv: bytes | None = None) -> bytes:
     if not data or len(data) % 16:
         raise ValueError("Invalid encrypted block length")
@@ -39,6 +31,13 @@ def decrypt(key: bytes, data: bytes, iv: bytes | None = None) -> bytes:
     plain = cipher.update(data) + cipher.finalize()
     pad = PKCS7(128).unpadder()
     return pad.update(plain) + pad.finalize()
+
+
+def encrypt_raw(key: bytes, data: bytes) -> bytes:
+    """Encrypt aligned AES-ECB blocks without trailing padding (Tuya 3.4 key derivation)."""
+    if not data or len(data) % 16:
+        raise ValueError("Invalid raw block length")
+    return encrypt(key, data)[: len(data)]
 
 
 def pack_signal(
