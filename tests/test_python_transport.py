@@ -139,6 +139,59 @@ def test_lan_media_uses_camera_capture_timestamp_ms_for_video_bursts():
     assert [pkt[2] for pkt in received] == [0, 11250, 22500]
 
 
+def test_lan_media_video_timestamp_stays_monotonic_across_missing_capture_timestamps(monkeypatch):
+    import custom_components.tuya_camera.media.lan as media_lan
+
+    now = [0.0]
+    monkeypatch.setattr(media_lan.time, "monotonic", lambda: now[0])
+    received = []
+    session = LanSession({"local": {"host": "192.168.0.2", "local_key": KEY.decode()}}, "test", lambda *a: received.append(a))
+    session.aes_key = KEY
+    for t_mono, frame_ms in ((0.05, 1000), (0.06, 1250), (0.10, 0), (0.15, 1350), (0.25, 1450)):
+        now[0] = t_mono
+        header = struct.pack("<IIQ16s", 0x10003, 0, frame_ms, bytes(16))
+        sub = struct.pack("<II", 0, 0)
+        session._media(seal(KEY, header + sub + b"\x41\x9a\x00"))
+    timestamps = [pkt[2] for pkt in received]
+    assert timestamps == sorted(timestamps)
+    assert timestamps[0] == 0
+    assert timestamps[1] == 22500
+    assert timestamps[2] > timestamps[1]
+    assert timestamps[3] > timestamps[2]
+    assert timestamps[4] == timestamps[3] + 9000
+
+
+async def test_lan_session_close_cleans_up_transport_when_disconnect_cancelled():
+    import asyncio
+    from unittest.mock import Mock
+
+    camera = {"camera_id": "cam34", "local": {"host": "192.168.0.50", "version": "3.4", "local_key": KEY.decode()}}
+    signaling = LanSignaling(camera, "uid")
+    started = asyncio.Event()
+
+    async def blocked_send(*_args, **_kwargs):
+        started.set()
+        await asyncio.sleep(10)
+
+    signaling.send = blocked_send
+    session = LanSession(camera, "uid", lambda *_: None, signaling=signaling)
+    session._session_header = {"sessionid": "s1"}
+    transport = Mock()
+    session.transport = transport
+    session.task(asyncio.sleep(10))
+
+    close_task = asyncio.create_task(session.close())
+    await asyncio.wait_for(started.wait(), 2)
+    close_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await close_task
+
+    transport.close.assert_called_once()
+    assert session.transport is None
+    assert not session.tasks
+    assert session.failed.is_set()
+
+
 async def test_lan_signaling_set_dp_preserves_unrelated_telemetry_and_events():
     from unittest.mock import AsyncMock
 
@@ -236,10 +289,11 @@ def test_rtsp_sdp_includes_sprop_parameter_sets_when_sps_pps_present():
 
 
 @pytest.mark.parametrize("long", [False, True])
-def test_media_header_forms_and_padding(long):
+@pytest.mark.parametrize("legacy_ts", [100, 160])
+def test_media_header_forms_and_padding(long, legacy_ts):
     nal = b"\x65" + bytes(range(256))
     header = struct.pack("<I", 0x10003) + bytes(28)
-    sub = struct.pack("<IQI", len(nal) + 12, 100, 0) if long else struct.pack("<II", 100, 0)
+    sub = struct.pack("<IQI", len(nal) + 12, legacy_ts, 0) if long else struct.pack("<II", legacy_ts, 0)
     sealed = seal(KEY, header + sub + nal)
     assert open_media(KEY, sealed) == (0x10003, nal)
     with pytest.raises(ValueError):

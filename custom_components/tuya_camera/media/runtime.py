@@ -11,6 +11,9 @@ from .cloud import CloudAccount, CloudSession, MediaAuthenticationError, MediaEr
 from .lan import SUPPORTED_LAN_VERSIONS, LanSession, LanSignaling, resolve_host
 from .rtsp import MediaSource, RtspServer
 
+IDLE_REFRESH_TIMEOUT = 5.0
+MAX_MISSED_REFRESHES = 2
+
 
 class MediaRuntime:
     """Own every socket/task; a failed camera can reconnect on the next request."""
@@ -26,6 +29,7 @@ class MediaRuntime:
         self.signalings: dict[str, LanSignaling] = {}
         self._signaling_locks: dict[str, asyncio.Lock] = {}
         self._starting_media: dict[str, int] = {}
+        self._missed_refreshes: dict[str, int] = {}
         self.server = None
         self.configs = {}
         self.account = CloudAccount(session, data, self._reauth)
@@ -105,6 +109,7 @@ class MediaRuntime:
                 await signaling.close()
                 raise
             self.signalings[camera_id] = signaling
+            self._missed_refreshes.pop(camera_id, None)
             return signaling
 
     async def _invalidate_signaling(self, camera_id: str, signaling: LanSignaling) -> None:
@@ -112,6 +117,7 @@ class MediaRuntime:
         async with lock:
             if self.signalings.get(camera_id) is signaling:
                 self.signalings.pop(camera_id, None)
+            self._missed_refreshes.pop(camera_id, None)
             await signaling.close()
 
     def _audio_codec_detected(self, camera_id: str, codec: str) -> None:
@@ -245,11 +251,36 @@ class MediaRuntime:
             return {"dps": dict(target.values)}
         if operation == "refresh":
             if active_session is None and not self._starting_media.get(camera_id):
+                reply_event = getattr(target, "dp_reply_event", None)
+                before = getattr(target, "dp_replies", 0)
+                if isinstance(reply_event, asyncio.Event):
+                    reply_event.clear()
                 await target.query_dps()
+                if isinstance(reply_event, asyncio.Event):
+                    replied = False
+                    with suppress(TimeoutError):
+                        async with asyncio.timeout(IDLE_REFRESH_TIMEOUT):
+                            while getattr(target, "dp_replies", 0) == before and not target.failed.is_set():
+                                await reply_event.wait()
+                                reply_event.clear()
+                            replied = getattr(target, "dp_replies", 0) > before and not target.failed.is_set()
+                    if replied:
+                        self._missed_refreshes.pop(camera_id, None)
+                    else:
+                        missed = self._missed_refreshes.get(camera_id, 0) + 1
+                        self._missed_refreshes[camera_id] = missed
+                        if missed >= MAX_MISSED_REFRESHES or target.failed.is_set():
+                            self._missed_refreshes.pop(camera_id, None)
+                            await self._invalidate_signaling(camera_id, target)
+                            raise MediaError("Local signaling timed out")
             return {"dps": {}}
         if operation == "receive":
             with suppress(TimeoutError):
-                return {"dps": await asyncio.wait_for(target.reports.get(), .1)}
+                item = await asyncio.wait_for(target.reports.get(), .1)
+                if isinstance(item, tuple):
+                    dps, is_initial = item
+                    return {"dps": dps, **({"initial": True} if is_initial else {})}
+                return {"dps": item}
             if target.failed.is_set():
                 raise MediaError("Local media is inactive")
             return {"dps": {}}

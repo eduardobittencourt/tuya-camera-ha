@@ -132,7 +132,16 @@ def open_media_packet(key: bytes, data: bytes) -> tuple[int, bytes, int | None, 
     timestamp_ms = struct.unpack_from("<Q", msg, 8)[0]
     sub = msg[32:]
     has_len_header = len(sub) >= 16 and struct.unpack_from("<I", sub)[0] == len(sub) - 4
-    if has_len_header and (sub[4] & 0xC0) == 0x80:
+    # Only audio frames (0x10005) wrap RTP v2; video frames (0x10003) use raw Tuya sub-headers.
+    # Require a known G.711 payload type and non-zero RTP timestamp/SSRC bytes so legacy
+    # <IQI headers (where bytes 8..16 are zero) are never misinterpreted as RTP flags.
+    if (
+        cmd == 0x10005
+        and has_len_header
+        and (sub[4] & 0xC0) == 0x80
+        and (sub[5] & 0x7F) in (0, 8)
+        and sub[8:16] != bytes(8)
+    ):
         vpxcc = sub[4]
         rtp_pt = sub[5] & 0x7F
         offset = 16 + 4 * (vpxcc & 0x0F)

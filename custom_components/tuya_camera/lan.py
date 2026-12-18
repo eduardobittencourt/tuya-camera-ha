@@ -158,6 +158,7 @@ class LocalCamera:
         self._revisions: dict[str, int] = {}
         self._connection_observed: set[str] = set()
         self._control_initialized = True
+        self._startup_drained = True
         self.connected = False
         self.status = "not_provisioned" if not self.config.get("local_key") else "disconnected"
         self.motion = False
@@ -171,6 +172,7 @@ class LocalCamera:
         self._motion_until = 0.0
         self._sound_until = 0.0
         self._cry_until = 0.0
+        self._cry_expiry_handle: asyncio.TimerHandle | None = None
         self._event_fingerprints: dict[str, bytes] = {}
         self._versions = ("3.3", "3.4", "3.5", "3.1")
 
@@ -226,7 +228,23 @@ class LocalCamera:
                       getattr(function, "__name__", "unknown"), time.monotonic() - started, type(result).__name__)
         return result
 
+    def _schedule_cry_expiry(self) -> None:
+        if self._cry_expiry_handle is not None:
+            self._cry_expiry_handle.cancel()
+            self._cry_expiry_handle = None
+        with suppress(RuntimeError):
+            self._cry_expiry_handle = asyncio.get_running_loop().call_later(10, self._expire_cry)
+
+    def _expire_cry(self) -> None:
+        self._cry_expiry_handle = None
+        if self.cry and time.monotonic() >= self._cry_until:
+            self.cry = False
+            self.changed()
+
     async def _close(self) -> None:
+        if self._cry_expiry_handle is not None:
+            self._cry_expiry_handle.cancel()
+            self._cry_expiry_handle = None
         if self._device:
             await self._call(self._device.close)
             self._device = None
@@ -268,6 +286,7 @@ class LocalCamera:
                     self.sound, self._sound_until = True, now + 10
                 if live and fresh and code == "baby_cry_upload":
                     self.cry, self._cry_until = True, now + 10
+                    self._schedule_cry_expiry()
         self.changed()
         return True
 
@@ -279,6 +298,7 @@ class LocalCamera:
             return False
         self.connected, self.status = True, "connected"
         self._control_initialized = True
+        self._startup_drained = True
         self._ready.set()
         self.changed()
         return True
@@ -312,6 +332,7 @@ class LocalCamera:
             # Device22 auto-detection would switch to an incompatible query.
             self._device.disabledetect = True
             self._control_initialized = False
+            self._startup_drained = False
         result = await self._call(self._device.status)
         if self.on_demand and not self._apply(result):
             deadline = time.monotonic() + 8
@@ -414,7 +435,8 @@ class LocalCamera:
                             await self._close()
                         else:
                             # Empty acknowledgements/heartbeats are not DP failures.
-                            self._apply(response, live=True)
+                            is_initial = isinstance(response, dict) and bool(response.get("initial"))
+                            self._apply(response, live=not is_initial)
                     now = time.monotonic()
                     if self.motion and now >= self._motion_until:
                         self.motion = False
@@ -453,7 +475,7 @@ class LocalCamera:
 
     async def _prepare_battery_command(self, code: str, *, require_observed: bool = True) -> None:
         """Finish the initial read burst before sending the first CONTROL."""
-        if self._control_initialized:
+        if self._control_initialized or (not require_observed and self._startup_drained):
             return
         _LOGGER.debug("Waiting for initial report for %s", code)
         if require_observed:
@@ -477,13 +499,16 @@ class LocalCamera:
                 self._apply(await self._call(self._device.receive))
         # Drain duplicates and the tail of the initialization batch. A timeout
         # ends the drain; no extra DP query may overtake the following CONTROL.
-        deadline = time.monotonic() + 3
-        while not self._stopping.is_set() and time.monotonic() < deadline:
-            response = await self._call(self._device.receive)
-            if response is None:
-                break
-            self._apply(response)
-        self._control_initialized = True
+        if require_observed or not self._startup_drained:
+            deadline = time.monotonic() + 3
+            while not self._stopping.is_set() and time.monotonic() < deadline:
+                response = await self._call(self._device.receive)
+                if response is None:
+                    break
+                self._apply(response)
+            self._startup_drained = True
+        if require_observed:
+            self._control_initialized = True
         _LOGGER.debug("Initial report ready for %s", code)
 
     async def write(self, code: str, value) -> None:

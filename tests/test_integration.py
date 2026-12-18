@@ -421,6 +421,7 @@ async def test_battery_camera_send_action_skips_waiting_for_write_only_ptz_obser
             "schema": [
                 {"id": 145, "code": "wireless_electricity", "mode": "ro",
                  "property": {"type": "value", "min": 0, "max": 100, "scale": 0, "step": 1}},
+                {"id": 101, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}},
                 {"id": 116, "code": "ptz_stop", "mode": "wo", "property": {"type": "bool"}},
             ],
         },
@@ -428,13 +429,52 @@ async def test_battery_camera_send_action_skips_waiting_for_write_only_ptz_obser
     local = LocalCamera(hass, "entry_bat", camera, account_uid="uid")
     device = MagicMock()
     device.generate_payload.side_effect = lambda _cmd, dps, uid="": dps
-    device.send.return_value = {}
-    device.receive.return_value = None
+    device.send.side_effect = lambda dps: {"dps": dps}
+    device.receive.side_effect = [None, {"dps": {"101": False}}, None]
     local._device = device
     local.connected = True
+    local._control_initialized = False
+    local._startup_drained = False
     local._ready.set()
 
     await local.send_action("ptz_stop", True)
 
-    device.send.assert_called_once_with({"116": True})
+    assert device.send.call_args_list[0].args == ({"116": True},)
     assert local.connected
+    assert local._startup_drained is True
+    # Stateless PTZ must not bypass the first stateful command's observation gate.
+    assert local._control_initialized is False
+
+    await local.write("basic_indicator", True)
+    assert local._control_initialized is True
+    assert local.values["basic_indicator"] is True
+
+
+async def test_cry_pulse_expires_independently_of_lan_lock(hass, monkeypatch):
+    import asyncio
+    import time
+
+    from custom_components.tuya_camera.lan import LocalCamera
+
+    camera = {
+        "camera_id": "cry_cam",
+        "camera_name": "Baby",
+        "local": {
+            "local_key": KEY,
+            "schema": [
+                {"id": 237, "code": "baby_cry_upload", "mode": "ro", "property": {"type": "string"}},
+            ],
+        },
+    }
+    local = LocalCamera(hass, "entry_cry", camera)
+    loop = asyncio.get_running_loop()
+    real_call_later = loop.call_later
+    monkeypatch.setattr(loop, "call_later", lambda delay, cb, *args: real_call_later(0.02 if delay == 10 else delay, cb, *args))
+
+    local._apply({"dps": {"237": "fresh-cry"}}, live=True)
+    assert local.cry is True
+    local._cry_until = time.monotonic() - 1
+    async with local._lock:
+        await asyncio.sleep(0.05)
+        assert local.cry is False
+    await local._close()

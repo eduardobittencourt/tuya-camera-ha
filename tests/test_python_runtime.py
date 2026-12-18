@@ -600,3 +600,69 @@ async def test_runtime_rejects_signaling_failed_during_setup_and_keeps_empty_sch
         assert "cam34" not in runtime.signalings
     finally:
         await runtime.stop()
+
+
+async def test_runtime_marks_delayed_initial_report_and_retires_unresponsive_idle_refresh(
+    socket_enabled, monkeypatch,
+):
+    import custom_components.tuya_camera.media.runtime as media_runtime
+
+    monkeypatch.setattr(media_runtime, "IDLE_REFRESH_TIMEOUT", 0.05)
+    data = entry_data(LOGIN)
+    data["cameras"] = [{
+        "camera_id": "cam34",
+        "camera_name": "Wired",
+        "local": {
+            "host": "192.168.0.50",
+            "version": "3.4",
+            "local_key": KEY.decode(),
+            "media_password": "secret",
+            "schema": [
+                {"id": 101, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}},
+                {"id": 237, "code": "baby_cry_upload", "mode": "ro", "property": {"type": "string"}},
+            ],
+        },
+    }]
+    runtime = MediaRuntime(AsyncMock(), data, Mock(), Mock())
+    await runtime.start()
+    try:
+        signaling = AsyncMock()
+        signaling.host = "192.168.0.50"
+        signaling.failed = asyncio.Event()
+        signaling.initial_report = asyncio.Event()
+        signaling.initial_report.set()
+        signaling.dp_replies = 0
+        signaling.dp_reply_event = asyncio.Event()
+        signaling.values = {}
+        signaling.reports = asyncio.Queue()
+
+        calls = 0
+
+        async def query_side_effect():
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                signaling.dp_replies += 1
+                signaling.dp_reply_event.set()
+
+        signaling.query_dps.side_effect = query_side_effect
+
+        with patch("custom_components.tuya_camera.media.runtime.LanSignaling", return_value=signaling), \
+             patch("custom_components.tuya_camera.media.runtime.resolve_host", return_value="192.168.0.50"):
+            assert await runtime.local_request("cam34", "status") == {"dps": {}}
+            # Delayed initial DP report must be flagged initial=True; subsequent reports are live.
+            signaling.reports.put_nowait(({"237": "cached-cry"}, True))
+            signaling.reports.put_nowait(({"237": "fresh-cry"}, False))
+            assert await runtime.local_request("cam34", "receive") == {"dps": {"237": "cached-cry"}, "initial": True}
+            assert await runtime.local_request("cam34", "receive") == {"dps": {"237": "fresh-cry"}}
+
+            # A DP reply (even with unchanged values) counts as healthy.
+            assert await runtime.local_request("cam34", "refresh") == {"dps": {}}
+            # Consecutive missed idle refreshes retire the dead signaling connection.
+            assert await runtime.local_request("cam34", "refresh") == {"dps": {}}
+            with pytest.raises(MediaError, match="timed out"):
+                await runtime.local_request("cam34", "refresh")
+        signaling.close.assert_awaited_once()
+        assert "cam34" not in runtime.signalings
+    finally:
+        await runtime.stop()

@@ -85,6 +85,8 @@ class LanSignaling:
         self.seq = 0
         self.failed = asyncio.Event()
         self.initial_report = asyncio.Event()
+        self.dp_replies = 0
+        self.dp_reply_event = asyncio.Event()
         self._send_lock = asyncio.Lock()
         self._io_started = False
 
@@ -97,6 +99,7 @@ class LanSignaling:
     def _done(self, task: asyncio.Task) -> None:
         if not task.cancelled() and task.exception() is not None:
             self.failed.set()
+            self.dp_reply_event.set()
             if not self.signals.full():
                 self.signals.put_nowait(None)
 
@@ -179,6 +182,12 @@ class LanSignaling:
                 if body and not self.signals.full():
                     self.signals.put_nowait(body)
                 continue
+            has_dps = isinstance(body, dict) and (
+                "dps" in body or (isinstance(body.get("data"), dict) and "dps" in body["data"])
+            )
+            if has_dps:
+                self.dp_replies += 1
+                self.dp_reply_event.set()
             values = body.get("dps") or body.get("data", {}).get("dps") or {}
             safe = {}
             for key, value in values.items():
@@ -192,11 +201,12 @@ class LanSignaling:
                     raw = value.encode() if isinstance(value, str) else value
                     safe[key_str] = hashlib.sha256(raw).hexdigest()
             if safe:
+                is_initial = not self.initial_report.is_set()
                 self.values.update(safe)
                 self.initial_report.set()
                 if self.reports.full():
                     self.reports.get_nowait()
-                self.reports.put_nowait(safe)
+                self.reports.put_nowait((safe, is_initial))
 
     async def _heartbeat(self) -> None:
         while True:
@@ -212,13 +222,14 @@ class LanSignaling:
             type(value) in (bool, int, float) or (isinstance(value, str) and len(value) <= 256)
         ):
             raise ValueError("Invalid local command")
-        preserved: list[dict] = []
+        preserved: list = []
         while not self.reports.empty():
-            report = self.reports.get_nowait()
+            item = self.reports.get_nowait()
+            report, is_initial = item if isinstance(item, tuple) else (item, None)
             if isinstance(report, dict):
                 remaining = {key: val for key, val in report.items() if key != index}
                 if remaining:
-                    preserved.append(remaining)
+                    preserved.append((remaining, is_initial) if is_initial is not None else remaining)
         for report in preserved:
             if not self.reports.full():
                 self.reports.put_nowait(report)
@@ -232,6 +243,7 @@ class LanSignaling:
 
     async def close(self) -> None:
         self.failed.set()
+        self.dp_reply_event.set()
         tasks = list(self.tasks)
         for task in tasks:
             task.cancel()
@@ -290,6 +302,7 @@ class LanSession(asyncio.DatagramProtocol):
         self._session_header: dict | None = None
         self.video_time = self.audio_time = 0
         self._video_last_ms: int | None = None
+        self._video_last_monotonic: float | None = None
         self.picture_ended = True
         self.epoch = time.monotonic()
         self.last_video = self.epoch
@@ -323,6 +336,7 @@ class LanSession(asyncio.DatagramProtocol):
     def _done(self, task: asyncio.Task) -> None:
         if not task.cancelled() and task.exception() is not None:
             self.failed.set()
+            self.dp_reply_event.set()
             if not self.signals.full():
                 self.signals.put_nowait(None)
 
@@ -493,17 +507,31 @@ class LanSession(asyncio.DatagramProtocol):
             self._on_audio_codec(codec)
 
     def _next_video_timestamp(self, timestamp_ms: int) -> int:
-        """Use the camera's millisecond capture clock when available to preserve burst spacing."""
+        """Advance one monotonic 90 kHz video timeline using capture ms when present."""
+        now = time.monotonic()
         if timestamp_ms > 0:
             if self._video_last_ms is None:
+                if self._video_last_monotonic is not None:
+                    elapsed_ms = max(0, int((now - self._video_last_monotonic) * 1000))
+                    step = elapsed_ms * 90 if elapsed_ms <= 60_000 else 3000
+                    self.video_time = (self.video_time + step) & 0xFFFFFFFF
                 self._video_last_ms = timestamp_ms
+                self._video_last_monotonic = now
                 return self.video_time
             delta_ms = timestamp_ms - self._video_last_ms
             self._video_last_ms = timestamp_ms
+            self._video_last_monotonic = now
             if 0 <= delta_ms <= 60_000:
                 return (self.video_time + delta_ms * 90) & 0xFFFFFFFF
             return (self.video_time + 3000) & 0xFFFFFFFF
-        return int((time.monotonic() - self.epoch) * 90000) & 0xFFFFFFFF
+        self._video_last_ms = None
+        if self._video_last_monotonic is None:
+            self._video_last_monotonic = now
+            return int((now - self.epoch) * 90000) & 0xFFFFFFFF
+        elapsed_ms = max(0, int((now - self._video_last_monotonic) * 1000))
+        self._video_last_monotonic = now
+        step = elapsed_ms * 90 if elapsed_ms <= 60_000 else 3000
+        return (self.video_time + step) & 0xFFFFFFFF
 
     def _media(self, data: bytes) -> None:
         cmd, payload, rtp_pt, timestamp_ms = open_media_packet(self.aes_key, data)
@@ -544,19 +572,21 @@ class LanSession(asyncio.DatagramProtocol):
         await self.signaling.set_dp(index, value)
 
     async def close(self) -> None:
-        if not self._owns_signaling and self._session_header and not self.signaling.failed.is_set():
-            with suppress(OSError, ConnectionError, TimeoutError):
-                await asyncio.wait_for(
-                    self.signaling.send(32, {"header": {**self._session_header, "type": "disconnect"}, "msg": {}}),
-                    1,
-                )
-        tasks = list(self.tasks)
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-        if self.transport:
-            self.transport.close()
-            self.transport = None
-        if self._owns_signaling:
-            await self.signaling.close()
-        self.failed.set()
+        try:
+            if not self._owns_signaling and self._session_header and not self.signaling.failed.is_set():
+                with suppress(OSError, ConnectionError, TimeoutError):
+                    await asyncio.wait_for(
+                        self.signaling.send(32, {"header": {**self._session_header, "type": "disconnect"}, "msg": {}}),
+                        1,
+                    )
+        finally:
+            tasks = list(self.tasks)
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            if self.transport:
+                self.transport.close()
+                self.transport = None
+            if self._owns_signaling:
+                await self.signaling.close()
+            self.failed.set()

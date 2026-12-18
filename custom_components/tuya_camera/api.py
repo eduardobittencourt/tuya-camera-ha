@@ -212,10 +212,27 @@ class TuyaCameraApi:
                         audio = next(iter(skill.get("audios", [])), {})
                         codec = {101: "L16", 105: "PCMU", 106: "PCMA"}.get(audio.get("codecType"))
                         if codec:
-                            rate = audio.get("sampleRate") or 8000
-                            channels = audio.get("channels") or 1
-                            local["audio_codec"] = f"{codec}/{rate}/{channels}"
+                            rate = _positive_int(audio.get("sampleRate"), 8000)
+                            channels = _positive_int(audio.get("channels"), 1)
+                            if rate is not None and channels is not None:
+                                local["audio_codec"] = f"{codec}/{rate}/{channels}"
                 except (RuntimeError, ValueError, TypeError, AttributeError, aiohttp.ClientError, TimeoutError):
                     pass
             cameras.append({**camera, **({"local": local} if local else {})})
         return cameras
+
+
+def _positive_int(value, default: int) -> int | None:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        try:
+            parsed = int(value.strip())
+        except ValueError:
+            return None
+        return parsed if parsed > 0 else None
+    return None
