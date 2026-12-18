@@ -62,8 +62,11 @@ class FfmpegRelay:
             video = ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency",
                      "-pix_fmt", "yuv420p", "-vf", "scale=-2:720,fps=15", "-g", "30", "-b:v", "1200k"]
         return [
-            self.binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-rtsp_transport", "tcp",
-            "-timeout", "35000000", "-i", self.source(), "-map", "0:v:0", "-map", "0:a:0?", *video,
+            self.binary, "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-fflags", "+nobuffer", "-flags", "+low_delay",
+            "-fpsprobesize", "0", "-analyzeduration", "500000", "-probesize", "512000",
+            "-rtsp_transport", "tcp", "-timeout", "35000000", "-i", self.source(),
+            "-map", "0:v:0", "-map", "0:a:0?", *video,
             "-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "48k", "-f", "mpegts",
             "-mpegts_flags", "+resend_headers", "-muxdelay", "0", OUTPUT_PIPE,
         ]

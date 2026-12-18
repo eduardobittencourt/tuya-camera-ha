@@ -13,9 +13,17 @@ import pytest
 from aioice import stun
 
 from custom_components.tuya_camera.media import lan
-from custom_components.tuya_camera.media.crypto import authenticate, pack_signal, seal, unpack_signal
+from custom_components.tuya_camera.media.crypto import (
+    authenticate,
+    encrypt_raw,
+    pack_signal,
+    seal,
+    unpack_signal,
+    unpack_signal_bytes,
+)
 from custom_components.tuya_camera.media.kcp import KCP
 from custom_components.tuya_camera.media.rtsp import MediaSource, RtspServer
+from custom_components.tuya_camera.media.runtime import MediaRuntime
 from custom_components.tuya_camera.transcoder import FfmpegRelay
 
 pytestmark = pytest.mark.media
@@ -23,14 +31,17 @@ KEY = b"0123456789abcdef"
 
 
 class SyntheticCamera(asyncio.DatagramProtocol):
-    def __init__(self, nals):
+    def __init__(self, nals, *, version="3.3", audio_rtp_pt=None):
         self.nals = nals
+        self.version = version
+        self.audio_rtp_pt = audio_rtp_pt
         self.transport = self.writer = None
         self.peer = None
         self.key = b""
         self.channels = {}
         self.task = None
         self.values = {"1": True}
+        self.tcp_connections = 0
 
     def connection_made(self, transport):
         self.transport = transport
@@ -55,31 +66,67 @@ class SyntheticCamera(asyncio.DatagramProtocol):
         return self.channels[conv]
 
     async def signaling(self, reader, writer):
+        import hashlib
+
+        self.tcp_connections += 1
         self.writer = writer
         self.channels = {}
         self.peer = None
+        session_key = KEY
         try:
+            if self.version == "3.4":
+                head = await reader.readexactly(16)
+                cmd, local_nonce = unpack_signal_bytes(
+                    KEY, head + await reader.readexactly(struct.unpack_from("!I", head, 12)[0]), version="3.4",
+                )
+                assert cmd == 3 and len(local_nonce) == 16
+                remote_nonce = b"fedcba9876543210"
+                resp_payload = remote_nonce + hmac.digest(KEY, local_nonce, hashlib.sha256)
+                writer.write(pack_signal(KEY, 1, 4, resp_payload, version="3.4"))
+                await writer.drain()
+                head = await reader.readexactly(16)
+                cmd, finish = unpack_signal_bytes(
+                    KEY, head + await reader.readexactly(struct.unpack_from("!I", head, 12)[0]), version="3.4",
+                )
+                assert cmd == 5 and hmac.compare_digest(finish, hmac.digest(KEY, remote_nonce, hashlib.sha256))
+                session_key = encrypt_raw(KEY, bytes(a ^ b for a, b in zip(local_nonce, remote_nonce, strict=True)))
             while True:
                 head = await reader.readexactly(16)
-                cmd, body = unpack_signal(KEY, head + await reader.readexactly(struct.unpack_from("!I", head, 12)[0]))
-                if cmd == 10:
-                    writer.write(pack_signal(KEY, 1, 8, {"dps": self.values}))
+                cmd, body = unpack_signal(
+                    session_key,
+                    head + await reader.readexactly(struct.unpack_from("!I", head, 12)[0]),
+                    version=self.version,
+                )
+                if cmd in (10, 16):
+                    writer.write(pack_signal(session_key, 1, 8, {"dps": self.values}, version=self.version))
                 elif cmd == 7:
                     assert body["uid"] == "account-user"
                     self.values.update(body["dps"])
-                    writer.write(pack_signal(KEY, 2, 8, {"dps": self.values}))
+                    writer.write(pack_signal(session_key, 2, 8, {"dps": self.values}, version=self.version))
+                elif cmd == 13:
+                    self.values.update(body["data"]["dps"])
+                    writer.write(pack_signal(session_key, 2, 8, {"dps": self.values}, version=self.version))
                 elif cmd == 32:
                     header, msg = body["header"], body["msg"]
                     reply = {**header, "from": header["to"], "to": header["from"]}
                     if header["type"] == "offer":
                         self.key = bytes.fromhex(lan.attribute(msg["sdp"], "aes-key"))
                         sdp = f"a=ice-ufrag:abcd\r\na=ice-pwd:abcdefghijklmnopqrstuvwx\r\na=aes-key:{self.key.hex()}\r\n"
-                        writer.write(pack_signal(KEY, 2, 32, {"header": {**reply, "type": "answer"}, "msg": {"sdp": sdp}}))
+                        writer.write(pack_signal(session_key, 2, 32, {
+                            "header": {**reply, "type": "answer"}, "msg": {"sdp": sdp},
+                        }, version=self.version))
                         port = self.transport.get_extra_info("sockname")[1]
-                        writer.write(pack_signal(KEY, 3, 32, {"header": {**reply, "type": "candidate"}, "msg": {
-                            "candidate": f"a=candidate:1 1 UDP 2130706431 127.0.0.1 {port} typ host"}}))
+                        writer.write(pack_signal(session_key, 3, 32, {"header": {**reply, "type": "candidate"}, "msg": {
+                            "candidate": f"a=candidate:1 1 UDP 2130706431 127.0.0.1 {port} typ host",
+                        }}, version=self.version))
                     elif header["type"] == "candidate":
+                        self.channels = {}
+                        self.peer = None
                         self.task = asyncio.create_task(self.media())
+                    elif header["type"] == "disconnect" and self.task:
+                        self.task.cancel()
+                        await asyncio.gather(self.task, return_exceptions=True)
+                        self.task = None
                 await writer.drain()
         except (OSError, asyncio.IncompleteReadError):
             pass
@@ -98,8 +145,14 @@ class SyntheticCamera(asyncio.DatagramProtocol):
             now = time.monotonic()
             if now >= clock:
                 nal = self.nals[index % len(self.nals)]
-                for cmd, payload in [(0x10003, nal), (0x10005, bytes(320))]:
-                    message = struct.pack("<I", cmd) + bytes(28) + struct.pack("<II", index * 20, 0) + payload
+                audio_payload = b"\xff" * 320 if self.audio_rtp_pt == 0 else bytes(320)
+                for cmd, payload in [(0x10003, nal), (0x10005, audio_payload)]:
+                    if cmd == 0x10005 and self.audio_rtp_pt is not None:
+                        rtp_hdr = struct.pack("!BBHII", 0x80, self.audio_rtp_pt, index & 0xFFFF, index * 320, 11)
+                        sub = struct.pack("<I", len(rtp_hdr) + len(payload)) + rtp_hdr
+                    else:
+                        sub = struct.pack("<II", index * 20, 0)
+                    message = struct.pack("<I", cmd) + bytes(28) + sub + payload
                     self.channel(1).send(seal(self.key, message))
                 index += 1
                 clock = now + .02
@@ -224,3 +277,62 @@ async def test_synthetic_lan_camera_through_python_rtsp_and_ffmpeg(
     assert all(not s.tasks and s.writer is None and s.transport is None for s in sessions)
     assert not server.tasks
     assert source.session is None
+
+
+async def test_synthetic_lan_34_always_on_camera_reuses_tcp_and_pcmu_audio(monkeypatch, socket_enabled):
+    ffmpeg = os.environ.get("TEST_FFMPEG_BINARY")
+    if not ffmpeg:
+        pytest.skip("Set TEST_FFMPEG_BINARY for actual media validation")
+    process = await asyncio.create_subprocess_exec(
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+        "-i", "testsrc2=size=320x240:rate=10", "-t", "2", "-c:v", "libx264", "-preset", "ultrafast",
+        "-tune", "zerolatency", "-g", "10", "-f", "h264", "pipe:1", stdout=asyncio.subprocess.PIPE,
+    )
+    raw, _ = await process.communicate()
+    assert process.returncode == 0
+    nals = [part for part in re.split(b"\x00\x00\x00?\x01", raw) if part]
+    camera = SyntheticCamera(nals, version="3.4", audio_rtp_pt=0)
+    transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: camera, local_addr=("127.0.0.1", 0))
+    signaling_server = await asyncio.start_server(camera.signaling, "127.0.0.1", 0)
+    monkeypatch.setattr(lan, "SIGNAL_PORT", signaling_server.sockets[0].getsockname()[1])
+    data = {
+        "application": "tuya_smart", "username": "u", "api_host": "a1.tuyaus.com",
+        "sid": "s", "ecode": "e", "uid": "account-user", "partner_identity": "p", "phone_device_id": "d",
+        "cameras": [{
+            "camera_id": "synthetic34",
+            "camera_name": "Synthetic 3.4",
+            "local": {
+                "host": "127.0.0.1", "version": "3.4", "local_key": KEY.decode(),
+                "media_password": "synthetic-password",
+                "schema": [{"id": 1, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}}],
+            },
+        }],
+    }
+    runtime = MediaRuntime(None, data, lambda: None, lambda: None)
+    runtime.account.call = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("offline LAN must not call cloud"))
+    await runtime.start()
+    relay = FfmpegRelay(ffmpeg, lambda: runtime.source_url("synthetic34"), lambda: False)
+    await relay.start()
+    try:
+        # Initial LAN control status opens the single persistent TCP 6668 connection.
+        assert await runtime.local_request("synthetic34", "status") == {"dps": {"1": True}}
+        assert camera.tcp_connections == 1
+        # Video session 1: snapshot over the SAME TCP 6668 connection.
+        jpeg = await relay.snapshot()
+        assert jpeg and jpeg.startswith(b"\xff\xd8")
+        assert camera.tcp_connections == 1
+        # Video session 2: H.264 + PCMU audio stream over the SAME TCP 6668 connection.
+        assert await asyncio.to_thread(inspect, relay.url) == {"video", "audio"}
+        assert camera.tcp_connections == 1
+        # DP write via protocol 3.4 CONTROL_NEW (cmd=13) over the shared socket.
+        await runtime.local_request("synthetic34", "set", index="1", value=False)
+        report = await runtime.local_request("synthetic34", "receive")
+        assert report == {"dps": {"1": False}}
+        assert camera.tcp_connections == 1
+    finally:
+        await relay.stop()
+        await runtime.stop()
+        signaling_server.close()
+        await signaling_server.wait_closed()
+        transport.close()
+    assert not runtime.signalings

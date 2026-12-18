@@ -8,19 +8,23 @@ import time
 from contextlib import suppress
 
 from .cloud import CloudAccount, CloudSession, MediaAuthenticationError, MediaError
-from .lan import LanSession, resolve_host
+from .lan import SUPPORTED_LAN_VERSIONS, LanSession, LanSignaling, resolve_host
 from .rtsp import MediaSource, RtspServer
 
 
 class MediaRuntime:
     """Own every socket/task; a failed camera can reconnect on the next request."""
 
-    def __init__(self, session, data: dict, on_change, on_auth_required):
+    def __init__(self, session, data: dict, on_change, on_auth_required, on_audio_codec=None):
         self.data, self.on_change, self.on_auth_required = data, on_change, on_auth_required
+        self.on_audio_codec = on_audio_codec
         self.ready = self.auth_required = False
         self.sources: dict = {}
         self.camera_status: dict = {}
         self.media: dict[str, MediaSource] = {}
+        self.persistent_cameras: dict[str, dict] = {}
+        self.signalings: dict[str, LanSignaling] = {}
+        self._signaling_locks: dict[str, asyncio.Lock] = {}
         self.server = None
         self.configs = {}
         self.account = CloudAccount(session, data, self._reauth)
@@ -41,7 +45,15 @@ class MediaRuntime:
         for camera in self.data["cameras"]:
             cid = camera["camera_id"]
             local = camera.get("local", {})
-            use_lan = bool(local.get("host") and local.get("version") == "3.3" and local.get("media_password"))
+            use_lan = bool(
+                local.get("host")
+                and local.get("version") in SUPPORTED_LAN_VERSIONS
+                and local.get("media_password")
+            )
+            on_demand = any(item.get("code") == "wireless_electricity" for item in local.get("schema", []))
+            if use_lan and not on_demand:
+                self.persistent_cameras[cid] = camera
+                self._signaling_locks[cid] = asyncio.Lock()
             path = "/" + secrets.token_urlsafe(24)
             hevc = False
             if not use_lan:
@@ -52,7 +64,11 @@ class MediaRuntime:
                     skill = json.loads(skill)
                 video = max(skill.get("videos", []), key=lambda v: v.get("width", 0) * v.get("height", 0), default={})
                 hevc = video.get("codecType") == 4
-            self.sources[cid] = {"path": path, "hevc": hevc, "transport": "lan" if use_lan else "cloud"}
+            self.sources[cid] = {
+                "path": path, "hevc": hevc, "transport": "lan" if use_lan else "cloud",
+                "persistent": bool(use_lan and not on_demand),
+                "audio_codec": local.get("audio_codec", ""),
+            }
             self.media[cid] = MediaSource(
                 lambda packet, c=camera, lan=use_lan: self._open(c, lan, packet),
                 lambda camera_id=cid: self.state(camera_id, "video"),
@@ -61,6 +77,42 @@ class MediaRuntime:
         await self.server.start()
         self.ready = True
         self.on_change()
+
+    async def ensure_signaling(self, camera_id: str) -> LanSignaling:
+        """Keep one shared TCP 6668 connection for always-on LAN cameras."""
+        camera = self.persistent_cameras[camera_id]
+        lock = self._signaling_locks.setdefault(camera_id, asyncio.Lock())
+        async with lock:
+            existing = self.signalings.get(camera_id)
+            if existing is not None and not existing.failed.is_set():
+                return existing
+            if existing is not None:
+                await existing.close()
+                self.signalings.pop(camera_id, None)
+            host = await asyncio.to_thread(resolve_host, camera["local"])
+            resolved = {**camera, "local": {**camera["local"], "host": host}}
+            signaling = LanSignaling(resolved, self.data["uid"])
+            try:
+                await signaling.connect()
+                await signaling.start_io()
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(signaling.initial_report.wait(), 2)
+            except BaseException:
+                await signaling.close()
+                raise
+            self.signalings[camera_id] = signaling
+            return signaling
+
+    def _audio_codec_detected(self, camera_id: str, codec: str) -> None:
+        source = self.sources.get(camera_id)
+        if source is None or source.get("audio_codec") == codec:
+            return
+        source["audio_codec"] = codec
+        if camera_id in self.persistent_cameras:
+            cam = self.persistent_cameras[camera_id]
+            self.persistent_cameras[camera_id] = {**cam, "local": {**cam["local"], "audio_codec": codec}}
+        if self.on_audio_codec:
+            self.on_audio_codec(camera_id, codec)
 
     def source_url(self, camera_id):
         return f"rtsp://127.0.0.1:{self.server.port}{self.sources[camera_id]['path']}"
@@ -71,7 +123,19 @@ class MediaRuntime:
         broker = wake = None
         try:
             async with asyncio.timeout(65):
-                if lan:
+                if lan and cid in self.persistent_cameras:
+                    self.state(cid, "connecting_lan")
+                    signaling = await self.ensure_signaling(cid)
+                    audio_codec = self.sources.get(cid, {}).get("audio_codec") or camera["local"].get("audio_codec")
+                    local_cfg = {**camera["local"], "host": signaling.host,
+                                 **({"audio_codec": audio_codec} if audio_codec else {})}
+                    camera = {**camera, "local": local_cfg}
+                    session = LanSession(
+                        camera, self.data["uid"], packet, signaling=signaling,
+                        on_audio_codec=lambda codec, cam_id=cid: self._audio_codec_detected(cam_id, codec),
+                    )
+                    await session.start()
+                elif lan:
                     host = await asyncio.to_thread(resolve_host, camera["local"])
                     camera = {**camera, "local": {**camera["local"], "host": host}}
                     self.state(cid, "connecting_lan")
@@ -135,19 +199,39 @@ class MediaRuntime:
     async def local_request(self, camera_id, operation, **payload):
         source = self.media.get(camera_id)
         session = source.session if source else None
-        if not isinstance(session, LanSession) or session.failed.is_set():
+        active_session = session if isinstance(session, LanSession) and not session.failed.is_set() else None
+        if operation == "stats":
+            if active_session is None:
+                raise MediaError("Local media is inactive")
+            return {"dps": dict(active_session.stats)}
+        target = active_session
+        if target is None and camera_id in self.persistent_cameras:
+            if operation == "status":
+                try:
+                    target = await self.ensure_signaling(camera_id)
+                except (OSError, ValueError, ConnectionError, TimeoutError):
+                    raise MediaError("Local signaling is unavailable") from None
+            else:
+                existing = self.signalings.get(camera_id)
+                if existing is not None and not existing.failed.is_set():
+                    target = existing
+        if target is None:
             raise MediaError("Local media is inactive")
         if operation == "status":
-            return {"dps": dict(session.values)}
+            return {"dps": dict(target.values)}
+        if operation == "refresh":
+            if active_session is None:
+                await target.query_dps()
+            return {"dps": {}}
         if operation == "receive":
             with suppress(TimeoutError):
-                return {"dps": await asyncio.wait_for(session.reports.get(), .1)}
+                return {"dps": await asyncio.wait_for(target.reports.get(), .1)}
+            if target.failed.is_set():
+                raise MediaError("Local media is inactive")
             return {"dps": {}}
         if operation == "set":
-            await session.set_dp(payload["index"], payload["value"])
+            await target.set_dp(payload["index"], payload["value"])
             return {"dps": {}}
-        if operation == "stats":
-            return {"dps": dict(session.stats)}
         raise MediaError("Unsupported local operation")
 
     async def stop(self):
@@ -155,4 +239,7 @@ class MediaRuntime:
         if self.server:
             await self.server.stop()
             self.server = None
+        signalings = list(self.signalings.values())
+        self.signalings.clear()
+        await asyncio.gather(*(signaling.close() for signaling in signalings), return_exceptions=True)
         self.on_change()

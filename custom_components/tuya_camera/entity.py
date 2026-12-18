@@ -18,21 +18,35 @@ SWITCHES = {
     "siren_switch": "Siren", "decibel_switch": "Sound detection", "motion_tracking": "Motion tracking",
     "motion_area_switch": "Detection area", "ipc_alarm_ind": "Alarm reporting",
     "ipc_privacy_zone": "Privacy zones", "wireless_awake": "Keep awake",
+    "cry_detection_switch": "Cry detection", "temp_min_switch": "Low temperature alarm",
+    "temp_max_switch": "High temperature alarm", "temp_setting": "Temperature alarm",
+    "ipc_lullaby": "Lullaby",
 }
 SELECTS = {
     "basic_nightvision": ("Night vision", {"0": "auto", "1": "off", "2": "on"}),
     "motion_sensitivity": ("Motion sensitivity", {}), "decibel_sensitivity": ("Sound sensitivity", {}),
     "record_mode": ("Recording mode", {}), "basic_anti_flicker": ("Anti-flicker", {}),
     "ipc_work_mode": ("Working mode", {}), "ipc_light_mode": ("Light mode", {}),
+    "ipc_lullaby_mode": ("Lullaby mode", {}), "ipc_lullaby_control": ("Lullaby control", {}),
+    "ipc_lullaby_list": ("Lullaby track", {}), "ipc_lullaby_command": ("Lullaby playback", {}),
 }
 NUMBERS = {
     "basic_device_volume": "Volume", "ipc_pir_sensitivity": "PIR sensitivity",
     "wireless_lowpower": "Low battery threshold", "motion_interval": "Motion alarm interval",
+    "temp_min_cvalue": "Low temperature threshold", "temp_max_cvalue": "High temperature threshold",
 }
 SENSORS = {
     "wireless_electricity": "Battery", "wireless_powermode": "Power source",
     "sd_status": "SD card status", "sd_format_state": "SD formatting progress",
+    "sensor_temperature": "Temperature", "sensor_humidity": "Humidity",
+    "crying_trans_phase": "Cry translation phase", "crying_trans_result": "Cry translation result",
 }
+PTZ_DIRECTIONS = (
+    ("0", "ptz_up", "PTZ up"),
+    ("4", "ptz_down", "PTZ down"),
+    ("6", "ptz_left", "PTZ left"),
+    ("2", "ptz_right", "PTZ right"),
+)
 
 
 def supported(local, code: str, kind: str, *, writable: bool = False) -> bool:

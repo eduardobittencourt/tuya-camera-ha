@@ -1,5 +1,6 @@
 """Numeric camera controls with schema-derived limits, scale and step."""
-from homeassistant.components.number import NumberEntity, NumberMode
+from homeassistant.components.number import NumberDeviceClass, NumberEntity, NumberMode
+from homeassistant.const import UnitOfTemperature
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity import EntityCategory
 
@@ -28,6 +29,9 @@ class CameraNumber(LocalEntity, NumberEntity):
         self._attr_native_max_value = prop["max"] / self._factor
         self._attr_native_step = prop.get("step", 1) / self._factor
         self._attr_native_unit_of_measurement = prop.get("unit") or None
+        if code in ("temp_min_cvalue", "temp_max_cvalue"):
+            self._attr_device_class = NumberDeviceClass.TEMPERATURE
+            self._attr_native_unit_of_measurement = prop.get("unit") or UnitOfTemperature.CELSIUS
 
     @property
     def native_value(self) -> float | None:

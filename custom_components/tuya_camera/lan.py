@@ -118,6 +118,9 @@ class MediaLANDevice:
     async def updatedps(self, ids, nowait=True):
         return None  # Status pushes share signaling; refresh can interrupt IPC video.
 
+    async def refresh(self):
+        return await self.media.local_request(self.camera_id, "refresh")
+
     async def set_value(self, index, value, nowait=True):
         await self.media.local_request(self.camera_id, "set", index=str(index), value=value)
 
@@ -159,6 +162,7 @@ class LocalCamera:
         self.status = "not_provisioned" if not self.config.get("local_key") else "disconnected"
         self.motion = False
         self.sound = False
+        self.cry = False
         self._signal = signal(entry_id, self.camera_id)
         self._device = None
         self._lock = asyncio.Lock()
@@ -166,6 +170,7 @@ class LocalCamera:
         self._stopping = asyncio.Event()
         self._motion_until = 0.0
         self._sound_until = 0.0
+        self._cry_until = 0.0
         self._event_fingerprints: dict[str, bytes] = {}
         self._versions = ("3.3", "3.4", "3.5", "3.1")
 
@@ -231,7 +236,7 @@ class LocalCamera:
         if not self.on_demand:
             self.values.clear()
             self.observed_at.clear()
-        self.motion = self.sound = False
+        self.motion = self.sound = self.cry = False
         self.changed()
 
     def _apply(self, response, *, live: bool = False) -> bool:
@@ -253,7 +258,7 @@ class LocalCamera:
                 self._revisions[code] = self._revisions.get(code, 0) + 1
                 self._connection_observed.add(code)
             # Initial status is a snapshot, not a new detection event.
-            if code in ("movement_detect_pic", "decibel_upload") and isinstance(value, (str, bytes)) and value:
+            if code in ("movement_detect_pic", "decibel_upload", "baby_cry_upload") and isinstance(value, (str, bytes)) and value:
                 fingerprint = hashlib.sha256(value.encode() if isinstance(value, str) else value).digest()
                 fresh = fingerprint != self._event_fingerprints.get(code)
                 self._event_fingerprints[code] = fingerprint
@@ -261,6 +266,8 @@ class LocalCamera:
                     self.motion, self._motion_until = True, now + 10
                 if live and fresh and code == "decibel_upload":
                     self.sound, self._sound_until = True, now + 10
+                if live and fresh and code == "baby_cry_upload":
+                    self.cry, self._cry_until = True, now + 10
         self.changed()
         return True
 
@@ -387,8 +394,10 @@ class LocalCamera:
                     if not self.connected:
                         await self._connect()
                         last_heartbeat = last_status = time.monotonic()
-                    elif not self.on_demand and not self.media_client and time.monotonic() - last_status >= 30:
-                        if not self._apply(await self._call(self._device.status)):
+                    elif not self.on_demand and time.monotonic() - last_status >= 30:
+                        if self.media_client:
+                            await self._call(self._device.refresh)
+                        elif not self._apply(await self._call(self._device.status)):
                             self.status = "disconnected"
                             await self._close()
                         last_status = time.monotonic()
@@ -413,6 +422,9 @@ class LocalCamera:
                     if self.sound and now >= self._sound_until:
                         self.sound = False
                         self.changed()
+                    if self.cry and now >= self._cry_until:
+                        self.cry = False
+                        self.changed()
             except Exception:  # noqa: BLE001 - protocol errors can contain keys and raw payloads
                 async with self._lock:
                     self.status = "connection_failed"
@@ -420,7 +432,7 @@ class LocalCamera:
             if not self.connected:
                 # Re-evaluate the LAN address after DHCP changes, without cloud discovery.
                 self.config = {key: value for key, value in self.config.items() if key not in ("host", "version")}
-            pause = 1 if self.on_demand or self.media_client else 30
+            pause = 1 if self.on_demand else (5 if self.media_client else 30)
             await self._pause(0.05 if self.connected else pause)
 
     async def _wake_for_command(self) -> None:
@@ -474,12 +486,19 @@ class LocalCamera:
         _LOGGER.debug("Initial report ready for %s", code)
 
     async def write(self, code: str, value) -> None:
+        await self._execute_command(code, value, confirm=True)
+
+    async def send_action(self, code: str, value) -> None:
+        """Send a stateless LAN action command (such as PTZ) without requiring a state echo."""
+        await self._execute_command(code, value, confirm=False)
+
+    async def _execute_command(self, code: str, value, *, confirm: bool) -> None:
         if self._command_release_task is not None:
             self._command_release_task.cancel()
             self._command_release_task = None
         self._command_users += 1
         try:
-            await self._write(code, value)
+            await self._write(code, value, confirm=confirm)
         finally:
             self._command_users -= 1
             if (not self._command_users and self._command_media_task is not None
@@ -498,7 +517,7 @@ class LocalCamera:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def _write(self, code: str, value) -> None:
+    async def _write(self, code: str, value, *, confirm: bool = True) -> None:
         definition = self.schema.get(code, {})
         if "w" not in definition.get("mode", ""):
             raise HomeAssistantError("This camera function is read-only")
@@ -540,6 +559,8 @@ class LocalCamera:
                 if isinstance(response, dict) and (response.get("Err") or response.get("Error")):
                     raise HomeAssistantError("The camera rejected the LAN command")
                 self._apply(response)
+                if not confirm:
+                    return
                 # Confirm from the camera; do not invent an optimistic state.
                 if not self.on_demand and not self.media_client:
                     self._apply(await self._call(self._device.status))

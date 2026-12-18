@@ -214,3 +214,98 @@ async def test_lan_entities_follow_schema_and_ha_services_use_only_local_command
             assert entity_registry.async_get(user_disabled.entity_id).disabled_by is er.RegistryEntryDisabler.USER
             assert await hass.config_entries.async_unload(entry.entry_id)
             await hass.async_block_till_done()
+
+
+async def test_environment_cry_lullaby_and_ptz_entities_are_schema_driven(hass, socket_enabled):
+    data = entry_data(LOGIN)
+    data["cameras"] = [data["cameras"][0]]
+    data["cameras"][0]["local"] = {
+        "local_key": KEY,
+        "schema": [
+            {"id": 116, "code": "ptz_stop", "mode": "rw", "property": {"type": "bool"}},
+            {"id": 119, "code": "ptz_control", "mode": "rw",
+             "property": {"type": "enum", "range": ["0", "2", "4", "6"]}},
+            {"id": 142, "code": "sensor_temperature", "mode": "ro",
+             "property": {"type": "value", "min": -30, "max": 50, "scale": 0, "step": 1, "unit": ""}},
+            {"id": 143, "code": "sensor_humidity", "mode": "ro",
+             "property": {"type": "value", "min": 0, "max": 100, "scale": 0, "step": 1}},
+            {"id": 167, "code": "cry_detection_switch", "mode": "rw", "property": {"type": "bool"}},
+            {"id": 232, "code": "ipc_lullaby_mode", "mode": "rw",
+             "property": {"type": "enum", "range": ["0", "1", "2"]}},
+            {"id": 234, "code": "ipc_lullaby_control", "mode": "rw",
+             "property": {"type": "enum", "range": ["0", "1", "2", "3"]}},
+            {"id": 235, "code": "ipc_lullaby_list", "mode": "rw",
+             "property": {"type": "enum", "range": ["0", "1", "2"]}},
+            {"id": 237, "code": "baby_cry_upload", "mode": "ro", "property": {"type": "string", "maxlen": 255}},
+            {"id": 239, "code": "temp_min_switch", "mode": "rw", "property": {"type": "bool"}},
+            {"id": 240, "code": "temp_max_cvalue", "mode": "rw",
+             "property": {"type": "value", "min": 0, "max": 50, "scale": 0, "step": 1, "unit": ""}},
+            {"id": 241, "code": "temp_min_cvalue", "mode": "rw",
+             "property": {"type": "value", "min": 0, "max": 50, "scale": 0, "step": 1, "unit": ""}},
+            {"id": 243, "code": "temp_max_switch", "mode": "rw", "property": {"type": "bool"}},
+            {"id": 251, "code": "crying_trans_phase", "mode": "rw",
+             "property": {"type": "enum", "range": ["1", "2", "3"]}},
+        ],
+    }
+    entry = MockConfigEntry(domain=DOMAIN, version=2, unique_id="account_env", data=data)
+    entry.add_to_hass(hass)
+    camera_id = data["cameras"][0]["camera_id"]
+    bridge = AsyncMock()
+    bridge.ready, bridge.auth_required, bridge.camera_status = True, False, {}
+    bridge.sources = {camera_id: {"hevc": False}}
+    bridge.source_url.side_effect = lambda cid: f"rtsp://127.0.0.1:1234/{cid}"
+    values = {
+        "142": 22, "143": 66, "167": True, "232": "2", "234": "0", "235": "1",
+        "237": "initial-cry-token", "239": False, "240": 30, "241": 18, "243": True, "251": "3",
+    }
+    device = MagicMock()
+    # Stateless PTZ commands return {} without echoing back in status().
+    device.set_value.side_effect = lambda key, value, nowait=False: (
+        {} if key in ("116", "119") else (values.update({key: value}) or {"dps": values.copy()})
+    )
+    device.status.side_effect = lambda: {"dps": values.copy()}
+
+    async def start(local):
+        local.connected, local.status = True, "connected"
+        local._ready.set()
+        local._device = device
+        local._apply({"dps": values})
+
+    with patch.object(FFmpegManager, "async_get_version", return_value=("7.0.2", 7)), \
+         patch("custom_components.tuya_camera.MediaRuntime", return_value=bridge), \
+         patch("custom_components.tuya_camera.lan.LocalCamera.start", start):
+        assert await async_setup_component(hass, "ffmpeg", {})
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        temp = next(s for s in hass.states.async_all("sensor") if s.attributes.get("device_class") == "temperature")
+        hum = next(s for s in hass.states.async_all("sensor") if s.attributes.get("device_class") == "humidity")
+        assert float(temp.state) == 22.0 and temp.attributes["unit_of_measurement"] == "°C"
+        assert float(hum.state) == 66.0 and hum.attributes["unit_of_measurement"] == "%"
+
+        numbers = hass.states.async_all("number")
+        assert len(numbers) == 2
+        assert all(n.attributes["unit_of_measurement"] == "°C" for n in numbers)
+        assert len(hass.states.async_all("switch")) == 3
+        assert len(hass.states.async_all("select")) == 3
+
+        cry = next(s for s in hass.states.async_all("binary_sensor") if s.attributes.get("device_class") == "sound")
+        assert cry.state == "off"  # Cached snapshot must not trigger cry detection.
+        local = entry.runtime_data.local_cameras[camera_id]
+        local._apply({"dps": {"237": "fresh-cry-event"}}, live=True)
+        await hass.async_block_till_done()
+        assert hass.states.get(cry.entity_id).state == "on"
+        assert "fresh-cry-event" not in str(local.__dict__)
+
+        buttons = sorted(hass.states.async_all("button"), key=lambda s: s.entity_id)
+        assert len(buttons) == 5
+        ptz_up = next(b for b in buttons if b.entity_id.endswith("_ptz_up"))
+        ptz_stop = next(b for b in buttons if b.entity_id.endswith("_ptz_stop"))
+        await hass.services.async_call("button", "press", {"entity_id": ptz_up.entity_id}, blocking=True)
+        await hass.services.async_call("button", "press", {"entity_id": ptz_stop.entity_id}, blocking=True)
+        await hass.async_block_till_done()
+        assert device.set_value.call_args_list[-2].args == ("119", "0")
+        assert device.set_value.call_args_list[-1].args == ("116", True)
+        assert local.connected  # Stateless PTZ must not disconnect the LAN socket.
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()

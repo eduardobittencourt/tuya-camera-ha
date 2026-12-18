@@ -381,3 +381,85 @@ async def test_rtsp_request_recovers_after_interrupted_reader_cleanup(socket_ena
         await server.stop()
     assert not server.tasks
     assert source.session is None
+
+
+async def test_runtime_selects_lan_for_34_wired_camera_offline_and_reuses_signaling(socket_enabled):
+    data = entry_data(LOGIN)
+    data["cameras"] = [{
+        "camera_id": "cam34",
+        "camera_name": "Baby Monitor",
+        "local": {
+            "host": "192.168.0.50",
+            "version": "3.4",
+            "local_key": KEY.decode(),
+            "media_password": "secret",
+            "schema": [
+                {"id": 101, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}},
+                {"id": 115, "code": "movement_detect_pic", "mode": "ro", "property": {"type": "raw"}},
+            ],
+        },
+    }]
+    runtime = MediaRuntime(AsyncMock(), data, Mock(), Mock())
+    runtime.account.call = AsyncMock(side_effect=AssertionError("cloud must not be called for LAN 3.4"))
+    await runtime.start()
+    try:
+        assert runtime.sources["cam34"]["transport"] == "lan"
+        assert "cam34" in runtime.persistent_cameras
+        runtime.account.call.assert_not_called()
+
+        signaling = AsyncMock()
+        signaling.host = "192.168.0.50"
+        signaling.failed = asyncio.Event()
+        signaling.initial_report = asyncio.Event()
+        signaling.initial_report.set()
+        signaling.values = {"101": True}
+        signaling.reports = asyncio.Queue()
+        signaling.reports.put_nowait({"101": False})
+
+        with patch("custom_components.tuya_camera.media.runtime.LanSignaling", return_value=signaling) as ctor, \
+             patch("custom_components.tuya_camera.media.runtime.resolve_host", return_value="192.168.0.50"):
+            assert await runtime.local_request("cam34", "status") == {"dps": {"101": True}}
+            assert await runtime.local_request("cam34", "receive") == {"dps": {"101": False}}
+            assert await runtime.local_request("cam34", "refresh") == {"dps": {}}
+            signaling.query_dps.assert_awaited_once()
+            assert await runtime.local_request("cam34", "set", index="101", value=False) == {"dps": {}}
+            signaling.set_dp.assert_awaited_once_with("101", False)
+            with pytest.raises(MediaError, match="inactive"):
+                await runtime.local_request("cam34", "stats")
+
+            media_session = AsyncMock()
+            media_session.failed = asyncio.Event()
+            with patch("custom_components.tuya_camera.media.runtime.LanSession", return_value=media_session) as ls:
+                opened = await runtime._open(data["cameras"][0], True, Mock())
+            assert opened is media_session
+            ctor.assert_called_once()
+            ls.assert_called_once()
+            assert ls.call_args.kwargs["signaling"] is signaling
+            media_session.start.assert_awaited_once()
+    finally:
+        await runtime.stop()
+    signaling.close.assert_awaited_once()
+    assert not runtime.signalings
+
+
+async def test_camera_stream_source_uses_direct_rtsp_only_for_persistent_lan_webrtc_audio():
+    from custom_components.tuya_camera.camera import TuyaCamera
+
+    entry = Mock()
+    runtime = Mock()
+    runtime.media.ready = True
+    runtime.media.auth_required = False
+    runtime.media.camera_status = {}
+    runtime.media.source_url.return_value = "rtsp://127.0.0.1:9999/cam"
+    runtime.relays = {"cam": Mock(url="http://127.0.0.1:8888/cam.ts", active_processes=0)}
+    entry.runtime_data = runtime
+    camera = TuyaCamera(entry, {"camera_id": "cam", "camera_name": "Baby"})
+
+    runtime.media.sources = {"cam": {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "PCMU/8000/1"}}
+    assert await camera.stream_source() == "rtsp://127.0.0.1:9999/cam"
+
+    runtime.media.sources = {"cam": {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "L16/8000/1"}}
+    assert await camera.stream_source() == "http://127.0.0.1:8888/cam.ts"
+
+    runtime.media.sources = {"cam": {"transport": "lan", "persistent": False, "hevc": False, "audio_codec": "PCMU/8000/1"}}
+    assert await camera.stream_source() == "http://127.0.0.1:8888/cam.ts"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import secrets
 import struct
 import time
@@ -137,11 +138,16 @@ class MediaSource:
                 queue.put_nowait((kind, packet))
 
     def sdp(self, base: str) -> str:
+        audio_codec = getattr(self.session, "audio_codec", self.audio_codec) if self.session else self.audio_codec
+        fmtp = "a=fmtp:96 packetization-mode=1"
+        if not self.hevc and 7 in self.parameters and 8 in self.parameters:
+            sprop = ",".join(base64.b64encode(self.parameters[nal]).decode() for nal in (7, 8))
+            fmtp += f";sprop-parameter-sets={sprop}"
         return "\r\n".join(("v=0", "o=- 1 1 IN IP4 127.0.0.1", "s=Tuya Camera", "t=0 0", "a=control:*",
                              "m=video 0 RTP/AVP 96", f"a=rtpmap:96 {'H265' if self.hevc else 'H264'}/90000",
-                             *( [] if self.hevc else ["a=fmtp:96 packetization-mode=1"] ),
+                             *( [] if self.hevc else [fmtp] ),
                              f"a=control:{base}/video", "m=audio 0 RTP/AVP 97",
-                             f"a=rtpmap:97 {self.audio_codec}", f"a=control:{base}/audio", ""))
+                             f"a=rtpmap:97 {audio_codec}", f"a=control:{base}/audio", ""))
 
 
 class RtspServer:

@@ -1,5 +1,6 @@
 """Read camera telemetry from the local DP connection."""
-from homeassistant.components.sensor import RestoreSensor, SensorDeviceClass
+from homeassistant.components.sensor import RestoreSensor, SensorDeviceClass, SensorStateClass
+from homeassistant.const import PERCENTAGE, UnitOfTemperature
 from homeassistant.helpers.entity import EntityCategory
 
 from .const import CONF_CAMERAS
@@ -26,7 +27,17 @@ class CameraSensor(LocalEntity, RestoreSensor):
         self._attr_native_unit_of_measurement = prop.get("unit") or None
         if code == "wireless_electricity":
             self._attr_device_class = SensorDeviceClass.BATTERY
-            self._attr_native_unit_of_measurement = "%"
+            self._attr_native_unit_of_measurement = PERCENTAGE
+        elif code == "sensor_temperature":
+            self._attr_entity_category = None
+            self._attr_device_class = SensorDeviceClass.TEMPERATURE
+            self._attr_state_class = SensorStateClass.MEASUREMENT
+            self._attr_native_unit_of_measurement = prop.get("unit") or UnitOfTemperature.CELSIUS
+        elif code == "sensor_humidity":
+            self._attr_entity_category = None
+            self._attr_device_class = SensorDeviceClass.HUMIDITY
+            self._attr_state_class = SensorStateClass.MEASUREMENT
+            self._attr_native_unit_of_measurement = prop.get("unit") or PERCENTAGE
 
     @property
     def native_value(self):

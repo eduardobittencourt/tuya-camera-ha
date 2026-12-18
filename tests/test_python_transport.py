@@ -8,10 +8,13 @@ import pytest
 from custom_components.tuya_camera.media.crypto import (
     decrypt,
     encrypt,
+    encrypt_raw,
     open_media,
+    open_media_packet,
     pack_signal,
     seal,
     unpack_signal,
+    unpack_signal_bytes,
 )
 from custom_components.tuya_camera.media.kcp import HEADER, KCP
 from custom_components.tuya_camera.media.lan import LanSession
@@ -56,6 +59,80 @@ def test_native_33_signal_layout_and_corruption():
     truncated = encrypt(KEY, b"hello")[:-1]
     with pytest.raises(ValueError):
         decrypt(KEY, truncated)
+
+
+def test_native_34_signal_layout_and_corruption():
+    import hmac
+
+    frame = pack_signal(KEY, 1, 32, {"header": {"type": "offer"}}, version="3.4")
+    assert struct.unpack_from("!IIII", frame)[:3] == (0x55AA, 1, 32)
+    assert unpack_signal(KEY, frame, version="3.4") == (32, {"header": {"type": "offer"}})
+    control = pack_signal(KEY, 2, 13, {"protocol": 5, "data": {"dps": {"101": True}}}, version="3.4")
+    # Inner 3.4 header is encrypted inside the payload; unpack strips both retcode and 3.4 prefix.
+    body = bytes(4) + control[16:-36]
+    response = struct.pack("!IIII", 0x55AA, 2, 13, len(body) + 36) + body
+    response += hmac.digest(KEY, response, hashlib.sha256) + struct.pack("!I", 0xAA55)
+    assert unpack_signal(KEY, response, version="3.4") == (13, {"protocol": 5, "data": {"dps": {"101": True}}})
+    raw_frame = pack_signal(KEY, 3, 3, b"0123456789abcdef", version="3.4")
+    assert unpack_signal_bytes(KEY, raw_frame, version="3.4") == (3, b"0123456789abcdef")
+    assert len(encrypt_raw(KEY, b"0123456789abcdef")) == 16
+    with pytest.raises(ValueError, match="raw block"):
+        encrypt_raw(KEY, b"short")
+    with pytest.raises(ValueError, match="Short LAN frame"):
+        unpack_signal(KEY, bytes(51), version="3.4")
+    with pytest.raises(ValueError, match="checksum"):
+        unpack_signal(KEY, frame[:-5] + bytes([frame[-5] ^ 1]) + frame[-4:], version="3.4")
+
+
+@pytest.mark.parametrize(
+    ("rtp_pt", "expected_codec", "expected_payload", "expected_step"),
+    [
+        (0, "PCMU/8000/1", b"\xff\x7f\xfe\x7e", 4),
+        (8, "PCMA/8000/1", b"\xd5\x55\xd4\x54", 4),
+        (None, "L16/8000/1", b"\x02\x01\x04\x03", 2),
+    ],
+)
+def test_lan_media_detects_audio_codec_from_rtp_header(rtp_pt, expected_codec, expected_payload, expected_step):
+    received = []
+    session = LanSession({"local": {"host": "192.168.0.2", "local_key": KEY.decode()}}, "test", lambda *a: received.append(a))
+    session.aes_key = KEY
+    raw_audio = b"\x01\x02\x03\x04" if rtp_pt is None else expected_payload
+    header = struct.pack("<I", 0x10005) + bytes(28)
+    if rtp_pt is None:
+        sub = struct.pack("<II", 0, 0)
+    else:
+        rtp_hdr = struct.pack("!BBHII", 0x80, rtp_pt, 1, 320, 11)
+        sub = struct.pack("<I", len(rtp_hdr) + len(raw_audio)) + rtp_hdr
+    sealed = seal(KEY, header + sub + raw_audio)
+    assert open_media_packet(KEY, sealed) == (0x10005, raw_audio, rtp_pt, 0)
+    session._media(sealed)
+    assert session.audio_codec == expected_codec
+    assert session._audio_seen.is_set()
+    assert received == [("audio", expected_payload, expected_step, False)]
+
+
+def test_lan_media_uses_camera_capture_timestamp_ms_for_video_bursts():
+    received = []
+    session = LanSession({"local": {"host": "192.168.0.2", "local_key": KEY.decode()}}, "test", lambda *a: received.append(a))
+    session.aes_key = KEY
+    for frame_ms in (1_700_000_000_000, 1_700_000_000_125, 1_700_000_000_250):
+        header = struct.pack("<IIQ16s", 0x10003, 0, frame_ms, bytes(16))
+        sub = struct.pack("<II", 0, 0)
+        session._media(seal(KEY, header + sub + b"\x41\x9a\x00"))
+    assert [pkt[2] for pkt in received] == [0, 11250, 22500]
+
+
+def test_rtsp_sdp_includes_sprop_parameter_sets_when_sps_pps_present():
+    import base64
+
+    source = MediaSource(lambda _: None, lambda: None)
+    sps = b"\x27\x4d\x00\x33"
+    pps = b"\x28\xee\x3c\x80"
+    source.packet("video", sps, 0, False)
+    source.packet("video", pps, 0, False)
+    sdp = source.sdp("rtsp://127.0.0.1:8554/cam")
+    expected = f"sprop-parameter-sets={base64.b64encode(sps).decode()},{base64.b64encode(pps).decode()}"
+    assert expected in sdp
 
 
 @pytest.mark.parametrize("long", [False, True])

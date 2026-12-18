@@ -187,6 +187,8 @@ class TuyaCameraApi:
 
     async def async_prepare_local_media(self, data: dict) -> list[dict]:
         """Provision media credentials once; never use cloud signaling here."""
+        import json
+
         client = TuyaPasswordClient.for_application(
             TuyaMobileApp(data["application"]), self._session, username=data["username"],
             endpoint=f"https://{data['api_host']}/api.json",
@@ -203,6 +205,16 @@ class TuyaCameraApi:
                     password = response.get("password")
                     if isinstance(password, str) and password:
                         local["media_password"] = password
+                    skill = response.get("skill")
+                    if isinstance(skill, str):
+                        skill = json.loads(skill)
+                    if isinstance(skill, dict):
+                        audio = next(iter(skill.get("audios", [])), {})
+                        codec = {101: "L16", 105: "PCMU", 106: "PCMA"}.get(audio.get("codecType"))
+                        if codec:
+                            rate = audio.get("sampleRate") or 8000
+                            channels = audio.get("channels") or 1
+                            local["audio_codec"] = f"{codec}/{rate}/{channels}"
                 except (RuntimeError, ValueError, TypeError, AttributeError, aiohttp.ClientError, TimeoutError):
                     pass
             cameras.append({**camera, **({"local": local} if local else {})})
