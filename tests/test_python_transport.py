@@ -228,6 +228,51 @@ async def test_lan_signaling_set_dp_preserves_unrelated_telemetry_and_events():
     assert signaling.reports.get_nowait() == {"237": "cry-fingerprint"}
 
 
+async def test_lan_signaling_unsolicited_report_does_not_consume_initial_status_marker():
+    import asyncio
+
+    camera = {
+        "camera_id": "cam34",
+        "local": {
+            "host": "192.168.0.50",
+            "version": "3.4",
+            "local_key": KEY.decode(),
+            "schema": [
+                {"id": 101, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}},
+                {"id": 237, "code": "baby_cry_upload", "mode": "ro", "property": {"type": "string"}},
+            ],
+        },
+    }
+    signaling = LanSignaling(camera, "uid")
+    frames = iter([
+        # Unsolicited push (cmd=8) arrives before the delayed initial DP_QUERY_NEW reply (cmd=16).
+        pack_signal(KEY, 1, 8, {"dps": {"101": True}}, version="3.4"),
+        pack_signal(KEY, 2, 16, {"dps": {"101": True, "237": "cached-cry-token"}}, version="3.4"),
+        pack_signal(KEY, 3, 8, {"dps": {"237": "fresh-cry-token"}}, version="3.4"),
+    ])
+
+    async def next_frame():
+        try:
+            return next(frames)
+        except StopIteration as err:
+            raise asyncio.IncompleteReadError(b"", 16) from err
+
+    signaling._read_raw_frame = next_frame
+    with pytest.raises(asyncio.IncompleteReadError):
+        await signaling._read_signals()
+
+    first, first_initial = signaling.reports.get_nowait()
+    second, second_initial = signaling.reports.get_nowait()
+    third, third_initial = signaling.reports.get_nowait()
+    assert first == {"101": True}
+    assert first_initial is False
+    assert "237" in second
+    assert second_initial is True
+    assert "237" in third
+    assert third_initial is False
+    assert second["237"] != third["237"]
+
+
 async def test_lan_signaling_bounds_stalled_send_and_close(monkeypatch):
     import asyncio
     from unittest.mock import Mock

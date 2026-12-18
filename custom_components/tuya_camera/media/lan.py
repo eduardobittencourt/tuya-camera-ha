@@ -85,6 +85,7 @@ class LanSignaling:
         self.seq = 0
         self.failed = asyncio.Event()
         self.initial_report = asyncio.Event()
+        self._initial_status_seen = False
         self.dp_replies = 0
         self.dp_reply_event = asyncio.Event()
         self._send_lock = asyncio.Lock()
@@ -201,9 +202,13 @@ class LanSignaling:
                     raw = value.encode() if isinstance(value, str) else value
                     safe[key_str] = hashlib.sha256(raw).hexdigest()
             if safe:
-                is_initial = not self.initial_report.is_set()
+                is_status_reply = cmd in (10, 16)
+                is_initial = is_status_reply and not self._initial_status_seen
+                if is_initial:
+                    self._initial_status_seen = True
                 self.values.update(safe)
-                self.initial_report.set()
+                if is_status_reply:
+                    self.initial_report.set()
                 if self.reports.full():
                     self.reports.get_nowait()
                 self.reports.put_nowait((safe, is_initial))
