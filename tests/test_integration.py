@@ -508,3 +508,27 @@ async def test_delayed_initial_report_during_write_confirmation_does_not_pulse_c
     assert local.values["basic_indicator"] is True
     assert local.cry is False
     await local._close()
+
+
+@pytest.mark.parametrize(("maximum", "scale", "raw", "expected"), [
+    (100, 1, 100, 100), (100, 1, 10, 10), (100, 1, 0, 0),
+    (100, 0, 80, 80), (1000, 1, 825, 82.5),
+])
+def test_battery_percentage_and_restore(maximum, scale, raw, expected):
+    from custom_components.tuya_camera.sensor import CameraSensor
+
+    code = "wireless_electricity"
+    entry = MagicMock()
+    local = entry.runtime_data.local_cameras["cam"]
+    local.schema = {code: {"property": {"type": "value", "min": 0, "max": maximum, "scale": scale}}}
+    local.values = {}
+    local.observed_at = {}
+    sensor = CameraSensor(entry, {"camera_id": "cam", "camera_name": "Camera"}, code, "Battery")
+    old = State("sensor.battery", str(raw / 10 ** scale), {"last_observed": "2026-01-01T00:00:00+00:00"})
+    sensor.restore_observation(old)
+    assert sensor.native_value == expected
+    saved = State("sensor.battery", str(sensor.native_value), sensor.extra_state_attributes)
+    local.values.clear()
+    sensor.restore_observation(saved)
+    assert local.values[code] == raw
+    assert sensor.native_value == expected

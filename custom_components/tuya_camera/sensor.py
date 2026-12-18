@@ -24,6 +24,10 @@ class CameraSensor(LocalEntity, RestoreSensor):
         super().__init__(entry, camera, code, name)
         prop = self.local.schema[code]["property"]
         self._factor = 10 ** prop.get("scale", 0)
+        # Some battery schemas already report whole percentages despite scale 1.
+        self._whole_percent = code == "wireless_electricity" and prop.get("max") == 100 and self._factor == 10
+        if self._whole_percent:
+            self._factor = 1
         self._attr_native_unit_of_measurement = prop.get("unit") or None
         if code == "wireless_electricity":
             self._attr_device_class = SensorDeviceClass.BATTERY
@@ -46,7 +50,17 @@ class CameraSensor(LocalEntity, RestoreSensor):
             return value / self._factor
         return value
 
+    @property
+    def extra_state_attributes(self):
+        attributes = super().extra_state_attributes
+        if self._whole_percent:
+            attributes["battery_scale"] = 0
+        return attributes
+
     def restored_state_value(self, state, extra_data=None):
+        if self._whole_percent and "battery_scale" not in state.attributes:
+            # Undo the previous division once when restoring a sleeping camera.
+            return round(float(state.state) * 10, 6)
         if self.device_class == SensorDeviceClass.TEMPERATURE:
             return restored_temperature_value(state, extra_data, self.native_unit_of_measurement, self._factor)
         return self.restored_value(state.state)
