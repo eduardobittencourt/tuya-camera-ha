@@ -10,6 +10,8 @@ from collections.abc import Callable
 from contextlib import suppress
 from urllib.parse import urlsplit
 
+from .h264 import normalize_sps
+
 REQUEST_TIMEOUT = 65
 WRITE_TIMEOUT = 5
 
@@ -116,6 +118,8 @@ class MediaSource:
                 return
             nal = payload[0] & 31
             if not self.hevc and nal in (7, 8):
+                if nal == 7:
+                    payload = normalize_sps(payload)
                 self.parameters[nal] = payload
             if not self.hevc and (nal == 5 or (nal == 28 and len(payload) > 1 and payload[1] & 0x9F == 0x85)):
                 for parameter in self.parameters.values():

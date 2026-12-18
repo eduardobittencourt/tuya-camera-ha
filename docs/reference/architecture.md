@@ -28,11 +28,13 @@ Cloud signaling can still be needed to wake a sleeping camera.
 
 `media/rtsp.py` serves RTP over RTSP/TCP on loopback with random paths, ephemeral
 ports, bounded reader queues, detected audio codecs (`PCMU`/`PCMA`/`L16`), and
-`sprop-parameter-sets` when H.264 parameters are available. Stalled readers are
-disconnected. `transcoder.py` runs HA's FFmpeg on demand for streaming and
-snapshots: H.264 is copied, H.265 becomes H.264 at 720p / 15 fps, and audio is
-normalized to AAC for Home Assistant HLS compatibility. Snapshots are fresh JPEG
-frames.
+`sprop-parameter-sets` when H.264 parameters are available. `media/h264.py`
+conservatively lowers overstated H.264 Main Level 5.1 SPS headers to 3.1 for
+supported 720p layouts without re-encoding so strict WebRTC decoders accept the
+stream. Stalled readers are disconnected. `transcoder.py` runs HA's FFmpeg on
+demand for streaming and snapshots: H.264 is copied, H.265 becomes H.264 at 720p
+/ 15 fps, and audio is normalized to AAC for Home Assistant HLS compatibility.
+Snapshots are fresh JPEG frames.
 
 ## Dependencies and compatibility
 

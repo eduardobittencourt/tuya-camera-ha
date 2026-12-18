@@ -253,3 +253,32 @@ def test_camera_address_follows_only_exact_private_mac(monkeypatch):
     monkeypatch.setattr("pathlib.Path.read_text", lambda _: "192.168.0.22 0 0 aa:bb:cc:dd:ee:ff 0 eth0\n203.0.113.5 0 0 aa:bb:cc:dd:ee:01 0 eth0")
     assert resolve_host({"mac": "AA-BB-CC-DD-EE-FF", "host": "192.168.0.10"}) == "192.168.0.22"
     assert resolve_host({"mac": "00:11:22:33:44:55", "host": "192.168.0.10"}) == "192.168.0.10"
+
+
+def test_main_level_normalization_in_sdp_and_rtp():
+    import asyncio
+    import base64
+
+    source = MediaSource(lambda _: None, lambda: None)
+    queue = asyncio.Queue()
+    source.consumers.add(queue)
+    sps = bytes.fromhex("274d0033e7402802dd35010101f0000003001000000301034000208800030cc37fff0280")
+    expected = sps[:3] + b"\x1f" + sps[4:]
+    source.packet("video", sps, 0, False)
+    source.packet("video", b"\x28\xee\x3c\x80", 0, False)
+    source.packet("video", b"\x65\x01", 0, True)
+    assert base64.b64encode(expected).decode() in source.sdp("rtsp://localhost")
+    assert queue.get_nowait()[1][12:] == expected
+    queue.get_nowait()
+    assert queue.get_nowait()[1][12:] == expected
+
+
+def test_main_level_preserves_unsupported_sps():
+    from custom_components.tuya_camera.media.h264 import normalize_sps
+
+    sps = bytes.fromhex("274d0033e7402802dd35010101f0000003001000000301034000208800030cc37fff0280")
+    for length in range(len(sps)):
+        assert normalize_sps(sps[:length]) == sps[:length]
+    for index, value in ((1, 100), (3, 31), (6, 40 + 1), (8, sps[8] ^ 0x04), (22, 8), (24, 0x7F)):
+        changed = sps[:index] + bytes([value]) + sps[index + 1:]
+        assert normalize_sps(changed) == changed
