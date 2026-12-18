@@ -279,7 +279,8 @@ async def test_synthetic_lan_camera_through_python_rtsp_and_ffmpeg(
     assert source.session is None
 
 
-async def test_synthetic_lan_34_always_on_camera_reuses_tcp_and_pcmu_audio(monkeypatch, socket_enabled):
+@pytest.mark.parametrize("battery", [False, True])
+async def test_synthetic_lan_34_camera_reuses_tcp_and_pcmu_audio(monkeypatch, socket_enabled, battery):
     ffmpeg = os.environ.get("TEST_FFMPEG_BINARY")
     if not ffmpeg:
         pytest.skip("Set TEST_FFMPEG_BINARY for actual media validation")
@@ -308,13 +309,21 @@ async def test_synthetic_lan_34_always_on_camera_reuses_tcp_and_pcmu_audio(monke
             },
         }],
     }
+    lease = None
+    if battery:
+        data["cameras"][0]["local"]["schema"].append({"id": 145, "code": "wireless_electricity"})
     runtime = MediaRuntime(None, data, lambda: None, lambda: None)
     runtime.account.call = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("offline LAN must not call cloud"))
     await runtime.start()
     relay = FfmpegRelay(ffmpeg, lambda: runtime.source_url("synthetic34"), lambda: False)
     await relay.start()
     try:
-        # Initial LAN control status opens the single persistent TCP 6668 connection.
+        if battery:
+            ready = asyncio.Event()
+            lease = asyncio.create_task(runtime.battery_control(data["cameras"][0], lambda _: None, ready.set))
+            await asyncio.wait_for(ready.wait(), 5)
+            assert not runtime.command_signalings["synthetic34"].initial_report.is_set()
+            assert not runtime.media["synthetic34"].lock.locked()
         assert await runtime.local_request("synthetic34", "status") == {"dps": {"1": True}}
         assert camera.tcp_connections == 1
         # Video session 1: snapshot over the SAME TCP 6668 connection.
@@ -330,6 +339,9 @@ async def test_synthetic_lan_34_always_on_camera_reuses_tcp_and_pcmu_audio(monke
         assert report == {"dps": {"1": False}}
         assert camera.tcp_connections == 1
     finally:
+        if lease:
+            lease.cancel()
+            await asyncio.gather(lease, return_exceptions=True)
         await relay.stop()
         await runtime.stop()
         signaling_server.close()

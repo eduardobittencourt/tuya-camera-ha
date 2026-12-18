@@ -58,7 +58,8 @@ class MediaRuntime:
             )
             schema = local.get("schema", [])
             on_demand = not schema or any(item.get("code") == "wireless_electricity" for item in schema)
-            if use_lan and not on_demand:
+            # Legacy 3.3 frames have no session-bound replay protection.
+            if use_lan and not on_demand and local.get("version") == "3.4":
                 self.persistent_cameras[cid] = camera
                 self._signaling_locks[cid] = asyncio.Lock()
             path = "/" + secrets.token_urlsafe(24)
@@ -73,7 +74,7 @@ class MediaRuntime:
                 hevc = video.get("codecType") == 4
             self.sources[cid] = {
                 "path": path, "hevc": hevc, "transport": "lan" if use_lan else "cloud",
-                "persistent": bool(use_lan and not on_demand),
+                "persistent": cid in self.persistent_cameras,
                 "audio_codec": local.get("audio_codec", ""),
             }
             self.media[cid] = MediaSource(
@@ -155,6 +156,11 @@ class MediaRuntime:
                         on_audio_codec=lambda codec, cam_id=cid: self._audio_codec_detected(cam_id, codec),
                     )
                     await session.start()
+                elif lan and cid in self.command_signalings:
+                    shared = self.command_signalings[cid]
+                    resolved = {**camera, "local": {**camera["local"], "host": shared.host}}
+                    session = LanSession(resolved, self.data["uid"], packet, signaling=shared)
+                    await session.start()
                 elif lan:
                     host = await asyncio.to_thread(resolve_host, camera["local"])
                     camera = {**camera, "local": {**camera["local"], "host": host}}
@@ -227,43 +233,50 @@ class MediaRuntime:
         """Reserve the LAN socket for a standby command without starting LAN video."""
         cid = camera["camera_id"]
         source = self.media[cid]
-        async with asyncio.timeout(60), source.lock:
-            # Serialize with playback startup and final release. An existing
-            # session already owns the socket used by local_request.
-            signaling = wake = None
-            try:
-                if source.session is None:
-                    host = await asyncio.to_thread(resolve_host, camera["local"])
-                    resolved = {**camera, "local": {**camera["local"], "host": host}}
-                    signaling = LanSignaling(resolved, self.data["uid"])
-                    try:
-                        await signaling.connect()
-                    except OSError:
-                        await signaling.close()
-                        wake = CloudSession(self.account, camera, lambda *_: None)
-                        await wake.start()
-                        await asyncio.wait_for(wake.first_video.wait(), 20)
+        signaling = wake = None
+        try:
+            async with asyncio.timeout(60):
+                async with source.lock:
+                    if source.session is not None:
+                        signaling = source.session.signaling
+                        source.session.set_command_lease(True)
+                    else:
+                        host = await asyncio.to_thread(resolve_host, camera["local"])
+                        resolved = {**camera, "local": {**camera["local"], "host": host}}
                         signaling = LanSignaling(resolved, self.data["uid"])
-                        await signaling.connect()
-                    await signaling.start_io()
-                    await asyncio.wait_for(signaling.initial_report.wait(), 10)
-                    if signaling.failed.is_set():
-                        raise ConnectionError("LAN command session closed")
+                        try:
+                            await signaling.connect()
+                        except OSError:
+                            await signaling.close()
+                            wake = CloudSession(self.account, camera, lambda *_: None)
+                            await wake.start()
+                            await asyncio.wait_for(wake.first_video.wait(), 20)
+                            signaling = LanSignaling(resolved, self.data["uid"])
+                            await signaling.connect()
+                        await signaling.start_io()
+                        await asyncio.wait_for(signaling.usable_report.wait(), 10)
+                        if signaling.failed.is_set():
+                            raise ConnectionError("LAN command session closed")
                     self.command_signalings[cid] = signaling
                 activity(True)
                 try:
                     ready()
-                    await (signaling or source.session).failed.wait()
+                    await signaling.failed.wait()
                 finally:
                     activity(False)
+        finally:
+            try:
+                if signaling is not None:
+                    async with source.lock:
+                        if self.command_signalings.get(cid) is signaling:
+                            self.command_signalings.pop(cid)
+                        if source.session is not None and source.session.signaling is signaling:
+                            source.session.set_command_lease(False)
+                        else:
+                            await signaling.close()
             finally:
-                self.command_signalings.pop(cid, None)
-                try:
-                    if signaling:
-                        await signaling.close()
-                finally:
-                    if wake:
-                        await wake.close()
+                if wake:
+                    await wake.close()
 
     async def local_request(self, camera_id, operation, **payload):
         source = self.media.get(camera_id)

@@ -85,6 +85,7 @@ class LanSignaling:
         self.seq = 0
         self.failed = asyncio.Event()
         self.initial_report = asyncio.Event()
+        self.usable_report = asyncio.Event()
         self._initial_status_seen = False
         self.dp_replies = 0
         self.dp_reply_event = asyncio.Event()
@@ -207,6 +208,7 @@ class LanSignaling:
                 if is_initial:
                     self._initial_status_seen = True
                 self.values.update(safe)
+                self.usable_report.set()
                 if is_status_reply:
                     self.initial_report.set()
                 if self.reports.full():
@@ -312,6 +314,10 @@ class LanSession(asyncio.DatagramProtocol):
         self.picture_ended = True
         self.epoch = time.monotonic()
         self.last_video = self.epoch
+
+    def set_command_lease(self, active: bool) -> None:
+        """Transfer battery socket ownership under the media source lock."""
+        self._owns_signaling = not active
 
     @property
     def writer(self) -> asyncio.StreamWriter | None:

@@ -148,6 +148,7 @@ class LocalCamera:
         self._wake = asyncio.Event()
         self._ready = asyncio.Event()
         self.wake_media = None
+        self.requires_command_lease = False
         self.media_client = None
         self._media_wake_task: asyncio.Task | None = None
         self._command_media_task: asyncio.Task | None = None
@@ -561,7 +562,7 @@ class LocalCamera:
         if not valid:
             raise HomeAssistantError("Invalid value for this camera function")
         if (self.on_demand and self.wake_media and not self._stopping.is_set()
-                and not (self.media_client and self.connected and self._window_open())):
+                and (self.requires_command_lease or not (self.media_client and self.connected and self._window_open()))):
             if self._media_wake_task is None or self._media_wake_task.done():
                 self._media_wake_task = asyncio.create_task(self._wake_for_command())
             await asyncio.shield(self._media_wake_task)

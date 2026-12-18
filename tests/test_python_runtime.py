@@ -577,9 +577,13 @@ async def test_runtime_rejects_signaling_failed_during_setup_and_keeps_empty_sch
             },
         },
     ]
+    data["cameras"].append({**data["cameras"][0], "camera_id": "legacy",
+                            "local": {**data["cameras"][0]["local"], "version": "3.3"}})
     runtime = MediaRuntime(AsyncMock(), data, Mock(), Mock())
     await runtime.start()
     try:
+        assert not runtime.sources["legacy"]["persistent"]
+        assert "legacy" not in runtime.persistent_cameras
         assert "cam34" in runtime.persistent_cameras
         # Empty schema must not skip cloud-wake fallback.
         assert "cam_empty" not in runtime.persistent_cameras
@@ -695,8 +699,8 @@ async def test_standby_command_after_cloud_wake_without_lan_video():
     asleep, awake, wake = AsyncMock(), AsyncMock(), AsyncMock()
     asleep.connect.side_effect = OSError()
     awake.failed = asyncio.Event()
-    awake.initial_report = asyncio.Event()
-    awake.initial_report.set()
+    awake.usable_report = asyncio.Event()
+    awake.usable_report.set()
     awake.values = {"101": True}
     awake.reports = asyncio.Queue()
     wake.first_video = asyncio.Event()
@@ -735,6 +739,7 @@ async def test_battery_control_reuses_playback_socket():
         await runtime.local_request("cam", "set", index="101", value=True)
         source.session.set_dp.assert_awaited_once_with("101", True)
     finally:
-        source.session.failed.set()
+        source.session.signaling.failed.set()
         await asyncio.wait_for(task, 2)
+    assert source.session._owns_signaling
     assert not source.lock.locked()

@@ -119,6 +119,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             camera_id = camera["camera_id"]
             local = runtime.local_cameras[camera_id]
             if local.media_client and local.on_demand and camera["local"].get("version") == "3.4":
+                local.requires_command_lease = True
                 local.wake_media = partial(media.battery_control, camera, local.media_activity)
             else:
                 local.wake_media = runtime.relays[camera_id].control_session
