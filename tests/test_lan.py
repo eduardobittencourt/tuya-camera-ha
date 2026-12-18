@@ -481,3 +481,31 @@ async def test_media_controls_share_go_socket_and_confirm_and_restore(hass, batt
     assert [call.kwargs for call in bridge.local_request.call_args_list if call.args[1] == "set"] == [
         {"index": "108", "value": "1"}, {"index": "108", "value": "0"},
     ]
+
+
+async def test_battery_command_reacquires_socket_during_activity_grace(hass):
+    from unittest.mock import AsyncMock
+
+    local = LocalCamera(hass, "entry", BATTERY_CAMERA, "synthetic-user")
+    local.requires_command_lease = True
+    local.media_client = MagicMock()
+    local.connected = True
+    local.media_activity(False)
+    assert local._window_open()
+    acquired = asyncio.Event()
+
+    async def wake(ready):
+        acquired.set()
+        local._ready.set()
+        ready()
+        await asyncio.Event().wait()
+
+    local.wake_media = AsyncMock(side_effect=wake)
+    local._control_initialized = True
+    local._device = AsyncMock()
+    try:
+        await local.send_action("basic_nightvision", "1")
+        assert acquired.is_set()
+        local._device.set_value.assert_awaited_once()
+    finally:
+        await local.stop()

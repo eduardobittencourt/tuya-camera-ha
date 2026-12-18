@@ -6,7 +6,8 @@
 
 Each supported camera provides live video and fresh JPEG snapshots through HA's
 native media components. Audio reception depends on the camera codec; talkback
-and PTZ are not exposed. See [compatibility](compatibility.md).
+is not exposed. PTZ buttons are exposed over LAN when the camera schema declares
+writable `ptz_control` or `ptz_stop` functions. See [compatibility](compatibility.md).
 
 ## Settings and readings
 
@@ -24,20 +25,26 @@ entities stay disabled.
 
 Depending on the camera's reported capabilities, entities can include:
 
-- Switches for detection settings, privacy, recording, indicators, image flip,
-  overlays, motion tracking, zones and keeping the device awake.
-- Selects for night vision, sensitivity, recording, anti-flicker and operating modes.
-- Numbers for PIR sensitivity, volume, low-battery threshold and alarm interval.
-- Sensors for battery, power source, SD-card state and formatting progress.
-- Binary sensors for LAN connection and fresh motion/sound reports.
+- Switches for detection settings (including cry detection), temperature alarms,
+  lullaby playback, privacy, recording, indicators, image flip, overlays, motion
+  tracking, zones and keeping the device awake.
+- Selects for night vision, sensitivity, recording, anti-flicker, operating modes
+  and lullaby controls.
+- Numbers for PIR sensitivity, volume, low-battery threshold, temperature alarm
+  thresholds and alarm interval.
+- Sensors for temperature, humidity, battery, power source, SD-card state,
+  formatting progress and cry translation diagnostics.
+- Binary sensors for LAN connection and fresh motion, sound and cry reports.
+- Buttons for stateless LAN PTZ actions (`ptz_control` directions and `ptz_stop`)
+  when declared writable in the camera schema.
 
 SD formatting, factory reset and unidentified raw alarm commands are not exposed.
 A vendor-specific enum is not interpreted as motion without supported semantics.
 
 ## Detection events
 
-Fresh local motion/sound reports produce ten-second pulses; initial cached
-reports do not. Repeated reports are deduplicated. Motion/sound entities on
+Fresh local motion, sound and cry reports produce ten-second pulses; initial
+cached reports do not. Repeated reports are deduplicated. Event entities on
 battery cameras are disabled by default because they cannot receive continuously
 while the camera sleeps. They can be enabled for live-session use.
 

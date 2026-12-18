@@ -187,6 +187,8 @@ class TuyaCameraApi:
 
     async def async_prepare_local_media(self, data: dict) -> list[dict]:
         """Provision media credentials once; never use cloud signaling here."""
+        import json
+
         client = TuyaPasswordClient.for_application(
             TuyaMobileApp(data["application"]), self._session, username=data["username"],
             endpoint=f"https://{data['api_host']}/api.json",
@@ -203,7 +205,34 @@ class TuyaCameraApi:
                     password = response.get("password")
                     if isinstance(password, str) and password:
                         local["media_password"] = password
+                    skill = response.get("skill")
+                    if isinstance(skill, str):
+                        skill = json.loads(skill)
+                    if isinstance(skill, dict):
+                        audio = next(iter(skill.get("audios", [])), {})
+                        codec = {101: "L16", 105: "PCMU", 106: "PCMA"}.get(audio.get("codecType"))
+                        if codec:
+                            rate = _positive_int(audio.get("sampleRate"), 8000)
+                            channels = _positive_int(audio.get("channels"), 1)
+                            if rate is not None and channels is not None:
+                                local["audio_codec"] = f"{codec}/{rate}/{channels}"
                 except (RuntimeError, ValueError, TypeError, AttributeError, aiohttp.ClientError, TimeoutError):
                     pass
             cameras.append({**camera, **({"local": local} if local else {})})
         return cameras
+
+
+def _positive_int(value, default: int) -> int | None:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        try:
+            parsed = int(value.strip())
+        except ValueError:
+            return None
+        return parsed if parsed > 0 else None
+    return None

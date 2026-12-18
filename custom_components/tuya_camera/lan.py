@@ -118,8 +118,11 @@ class MediaLANDevice:
     async def updatedps(self, ids, nowait=True):
         return None  # Status pushes share signaling; refresh can interrupt IPC video.
 
+    async def refresh(self):
+        return await self.media.local_request(self.camera_id, "refresh")
+
     async def set_value(self, index, value, nowait=True):
-        await self.media.local_request(self.camera_id, "set", index=str(index), value=value)
+        return await self.media.local_request(self.camera_id, "set", index=str(index), value=value)
 
     async def heartbeat(self):
         return None  # The signaling owner already sends heartbeats.
@@ -145,6 +148,7 @@ class LocalCamera:
         self._wake = asyncio.Event()
         self._ready = asyncio.Event()
         self.wake_media = None
+        self.requires_command_lease = False
         self.media_client = None
         self._media_wake_task: asyncio.Task | None = None
         self._command_media_task: asyncio.Task | None = None
@@ -155,10 +159,12 @@ class LocalCamera:
         self._revisions: dict[str, int] = {}
         self._connection_observed: set[str] = set()
         self._control_initialized = True
+        self._startup_drained = True
         self.connected = False
         self.status = "not_provisioned" if not self.config.get("local_key") else "disconnected"
         self.motion = False
         self.sound = False
+        self.cry = False
         self._signal = signal(entry_id, self.camera_id)
         self._device = None
         self._lock = asyncio.Lock()
@@ -166,6 +172,8 @@ class LocalCamera:
         self._stopping = asyncio.Event()
         self._motion_until = 0.0
         self._sound_until = 0.0
+        self._cry_until = 0.0
+        self._cry_expiry_handle: asyncio.TimerHandle | None = None
         self._event_fingerprints: dict[str, bytes] = {}
         self._versions = ("3.3", "3.4", "3.5", "3.1")
 
@@ -221,7 +229,23 @@ class LocalCamera:
                       getattr(function, "__name__", "unknown"), time.monotonic() - started, type(result).__name__)
         return result
 
+    def _schedule_cry_expiry(self) -> None:
+        if self._cry_expiry_handle is not None:
+            self._cry_expiry_handle.cancel()
+            self._cry_expiry_handle = None
+        with suppress(RuntimeError):
+            self._cry_expiry_handle = asyncio.get_running_loop().call_later(10, self._expire_cry)
+
+    def _expire_cry(self) -> None:
+        self._cry_expiry_handle = None
+        if self.cry and time.monotonic() >= self._cry_until:
+            self.cry = False
+            self.changed()
+
     async def _close(self) -> None:
+        if self._cry_expiry_handle is not None:
+            self._cry_expiry_handle.cancel()
+            self._cry_expiry_handle = None
         if self._device:
             await self._call(self._device.close)
             self._device = None
@@ -231,13 +255,15 @@ class LocalCamera:
         if not self.on_demand:
             self.values.clear()
             self.observed_at.clear()
-        self.motion = self.sound = False
+        self.motion = self.sound = self.cry = False
         self.changed()
 
     def _apply(self, response, *, live: bool = False) -> bool:
         """Never retain raw alarm packets, images, URLs or unknown DPs."""
         if not isinstance(response, dict) or response.get("Err") or response.get("Error"):
             return False
+        if response.get("initial"):
+            live = False
         dps = response.get("dps")
         if not isinstance(dps, dict):
             return False
@@ -253,7 +279,7 @@ class LocalCamera:
                 self._revisions[code] = self._revisions.get(code, 0) + 1
                 self._connection_observed.add(code)
             # Initial status is a snapshot, not a new detection event.
-            if code in ("movement_detect_pic", "decibel_upload") and isinstance(value, (str, bytes)) and value:
+            if code in ("movement_detect_pic", "decibel_upload", "baby_cry_upload") and isinstance(value, (str, bytes)) and value:
                 fingerprint = hashlib.sha256(value.encode() if isinstance(value, str) else value).digest()
                 fresh = fingerprint != self._event_fingerprints.get(code)
                 self._event_fingerprints[code] = fingerprint
@@ -261,6 +287,9 @@ class LocalCamera:
                     self.motion, self._motion_until = True, now + 10
                 if live and fresh and code == "decibel_upload":
                     self.sound, self._sound_until = True, now + 10
+                if live and fresh and code == "baby_cry_upload":
+                    self.cry, self._cry_until = True, now + 10
+                    self._schedule_cry_expiry()
         self.changed()
         return True
 
@@ -272,6 +301,7 @@ class LocalCamera:
             return False
         self.connected, self.status = True, "connected"
         self._control_initialized = True
+        self._startup_drained = True
         self._ready.set()
         self.changed()
         return True
@@ -305,6 +335,7 @@ class LocalCamera:
             # Device22 auto-detection would switch to an incompatible query.
             self._device.disabledetect = True
             self._control_initialized = False
+            self._startup_drained = False
         result = await self._call(self._device.status)
         if self.on_demand and not self._apply(result):
             deadline = time.monotonic() + 8
@@ -387,8 +418,10 @@ class LocalCamera:
                     if not self.connected:
                         await self._connect()
                         last_heartbeat = last_status = time.monotonic()
-                    elif not self.on_demand and not self.media_client and time.monotonic() - last_status >= 30:
-                        if not self._apply(await self._call(self._device.status)):
+                    elif not self.on_demand and time.monotonic() - last_status >= 30:
+                        if self.media_client:
+                            self._apply(await self._call(self._device.refresh))
+                        elif not self._apply(await self._call(self._device.status)):
                             self.status = "disconnected"
                             await self._close()
                         last_status = time.monotonic()
@@ -405,13 +438,17 @@ class LocalCamera:
                             await self._close()
                         else:
                             # Empty acknowledgements/heartbeats are not DP failures.
-                            self._apply(response, live=True)
+                            is_initial = isinstance(response, dict) and bool(response.get("initial"))
+                            self._apply(response, live=not is_initial)
                     now = time.monotonic()
                     if self.motion and now >= self._motion_until:
                         self.motion = False
                         self.changed()
                     if self.sound and now >= self._sound_until:
                         self.sound = False
+                        self.changed()
+                    if self.cry and now >= self._cry_until:
+                        self.cry = False
                         self.changed()
             except Exception:  # noqa: BLE001 - protocol errors can contain keys and raw payloads
                 async with self._lock:
@@ -420,7 +457,7 @@ class LocalCamera:
             if not self.connected:
                 # Re-evaluate the LAN address after DHCP changes, without cloud discovery.
                 self.config = {key: value for key, value in self.config.items() if key not in ("host", "version")}
-            pause = 1 if self.on_demand or self.media_client else 30
+            pause = 1 if self.on_demand else (5 if self.media_client else 30)
             await self._pause(0.05 if self.connected else pause)
 
     async def _wake_for_command(self) -> None:
@@ -439,47 +476,58 @@ class LocalCamera:
         except Exception:  # noqa: BLE001 - no dependency details in HA errors
             raise HomeAssistantError("The camera LAN connection is unavailable") from None
 
-    async def _prepare_battery_command(self, code: str) -> None:
+    async def _prepare_battery_command(self, code: str, *, require_observed: bool = True) -> None:
         """Finish the initial read burst before sending the first CONTROL."""
-        if self._control_initialized:
+        if self._control_initialized or (not require_observed and self._startup_drained):
             return
         _LOGGER.debug("Waiting for initial report for %s", code)
-        # Restored observations may include settings/sensors that this session
-        # never reports. Only the requested setting gates its own command.
-        deadline = time.monotonic() + 20
-        retry_at = time.monotonic() + 5
-        refreshed = False
-        heartbeat = time.monotonic()
-        while code not in self._connection_observed:
-            if self._stopping.is_set() or time.monotonic() >= deadline:
-                raise HomeAssistantError("The camera did not finish its initial LAN state report")
-            if time.monotonic() - heartbeat >= 10:
-                await self._call(self._device.heartbeat)
-                heartbeat = time.monotonic()
-            if not refreshed and time.monotonic() >= retry_at:
-                # The startup refresh can be ignored while a battery IPC wakes.
-                # Retry only the requested setting, once and before CONTROL.
-                await self._call(self._device.updatedps, [int(self.schema[code]["id"])], True)
-                refreshed = True
-            self._apply(await self._call(self._device.receive))
+        if require_observed:
+            # Restored observations may include settings/sensors that this session
+            # never reports. Only the requested setting gates its own command.
+            deadline = time.monotonic() + 20
+            retry_at = time.monotonic() + 5
+            refreshed = False
+            heartbeat = time.monotonic()
+            while code not in self._connection_observed:
+                if self._stopping.is_set() or time.monotonic() >= deadline:
+                    raise HomeAssistantError("The camera did not finish its initial LAN state report")
+                if time.monotonic() - heartbeat >= 10:
+                    await self._call(self._device.heartbeat)
+                    heartbeat = time.monotonic()
+                if not refreshed and time.monotonic() >= retry_at:
+                    # The startup refresh can be ignored while a battery IPC wakes.
+                    # Retry only the requested setting, once and before CONTROL.
+                    await self._call(self._device.updatedps, [int(self.schema[code]["id"])], True)
+                    refreshed = True
+                self._apply(await self._call(self._device.receive))
         # Drain duplicates and the tail of the initialization batch. A timeout
         # ends the drain; no extra DP query may overtake the following CONTROL.
-        deadline = time.monotonic() + 3
-        while not self._stopping.is_set() and time.monotonic() < deadline:
-            response = await self._call(self._device.receive)
-            if response is None:
-                break
-            self._apply(response)
-        self._control_initialized = True
+        if require_observed or not self._startup_drained:
+            deadline = time.monotonic() + 3
+            while not self._stopping.is_set() and time.monotonic() < deadline:
+                response = await self._call(self._device.receive)
+                if response is None:
+                    break
+                self._apply(response)
+            self._startup_drained = True
+        if require_observed:
+            self._control_initialized = True
         _LOGGER.debug("Initial report ready for %s", code)
 
     async def write(self, code: str, value) -> None:
+        await self._execute_command(code, value, confirm=True)
+
+    async def send_action(self, code: str, value) -> None:
+        """Send a stateless LAN action command (such as PTZ) without requiring a state echo."""
+        await self._execute_command(code, value, confirm=False)
+
+    async def _execute_command(self, code: str, value, *, confirm: bool) -> None:
         if self._command_release_task is not None:
             self._command_release_task.cancel()
             self._command_release_task = None
         self._command_users += 1
         try:
-            await self._write(code, value)
+            await self._write(code, value, confirm=confirm)
         finally:
             self._command_users -= 1
             if (not self._command_users and self._command_media_task is not None
@@ -498,7 +546,7 @@ class LocalCamera:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-    async def _write(self, code: str, value) -> None:
+    async def _write(self, code: str, value, *, confirm: bool = True) -> None:
         definition = self.schema.get(code, {})
         if "w" not in definition.get("mode", ""):
             raise HomeAssistantError("This camera function is read-only")
@@ -514,7 +562,7 @@ class LocalCamera:
         if not valid:
             raise HomeAssistantError("Invalid value for this camera function")
         if (self.on_demand and self.wake_media and not self._stopping.is_set()
-                and not (self.media_client and self.connected and self._window_open())):
+                and (self.requires_command_lease or not (self.media_client and self.connected and self._window_open()))):
             if self._media_wake_task is None or self._media_wake_task.done():
                 self._media_wake_task = asyncio.create_task(self._wake_for_command())
             await asyncio.shield(self._media_wake_task)
@@ -523,7 +571,7 @@ class LocalCamera:
                 raise HomeAssistantError("The camera LAN connection is unavailable")
             try:
                 if self.on_demand:
-                    await self._prepare_battery_command(code)
+                    await self._prepare_battery_command(code, require_observed=confirm)
                 revision = self._revisions.get(code, 0)
                 _LOGGER.debug("Sending LAN command for %s", code)
                 if self.on_demand or self.media_client:
@@ -540,6 +588,8 @@ class LocalCamera:
                 if isinstance(response, dict) and (response.get("Err") or response.get("Error")):
                     raise HomeAssistantError("The camera rejected the LAN command")
                 self._apply(response)
+                if not confirm:
+                    return
                 # Confirm from the camera; do not invent an optimistic state.
                 if not self.on_demand and not self.media_client:
                     self._apply(await self._call(self._device.status))

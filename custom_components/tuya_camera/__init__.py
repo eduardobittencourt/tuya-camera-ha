@@ -5,6 +5,7 @@ import asyncio
 import logging
 import shutil
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 from homeassistant.components.ffmpeg import get_ffmpeg_manager
@@ -25,7 +26,7 @@ from .transcoder import FfmpegRelay
 VERSION = "0.4.0"
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.CAMERA, Platform.SWITCH, Platform.SELECT, Platform.NUMBER,
-             Platform.SENSOR, Platform.BINARY_SENSOR]
+             Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON]
 
 
 def status_signal(entry_id: str) -> str:
@@ -75,7 +76,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if entry.state.value == "loaded":
             entry.async_start_reauth(hass)
 
-    media = MediaRuntime(async_get_clientsession(hass), entry.data, changed, reauth)
+    @callback
+    def audio_codec_detected(camera_id: str, codec: str) -> None:
+        updated = []
+        changed_entry = False
+        for cam in entry.data[CONF_CAMERAS]:
+            item = cam
+            if cam["camera_id"] == camera_id:
+                loc = dict(cam.get("local") or {})
+                if loc.get("audio_codec") != codec:
+                    loc["audio_codec"] = codec
+                    item = {**cam, "local": loc}
+                    changed_entry = True
+            updated.append(item)
+        if changed_entry:
+            hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_CAMERAS: updated})
+            async_dispatcher_send(hass, status_signal(entry.entry_id))
+
+    media = MediaRuntime(async_get_clientsession(hass), entry.data, changed, reauth, audio_codec_detected)
     runtime = RuntimeData(media, {})
     try:
         await media.start()
@@ -97,8 +115,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             await relay.start()
             runtime.relays[camera_id] = relay
         entry.runtime_data = runtime
-        for camera_id, local in runtime.local_cameras.items():
-            local.wake_media = runtime.relays[camera_id].control_session
+        for camera in entry.data[CONF_CAMERAS]:
+            camera_id = camera["camera_id"]
+            local = runtime.local_cameras[camera_id]
+            if local.media_client and local.on_demand and camera["local"].get("version") == "3.4":
+                local.requires_command_lease = True
+                local.wake_media = partial(media.battery_control, camera, local.media_activity)
+            else:
+                local.wake_media = runtime.relays[camera_id].control_session
             await local.start()
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         if not entry.data.get("confirmed_entities_policy"):

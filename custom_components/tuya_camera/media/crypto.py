@@ -33,7 +33,26 @@ def decrypt(key: bytes, data: bytes, iv: bytes | None = None) -> bytes:
     return pad.update(plain) + pad.finalize()
 
 
-def pack_signal(key: bytes, seq: int, cmd: int, payload: dict | None = None) -> bytes:
+def encrypt_raw(key: bytes, data: bytes) -> bytes:
+    """Encrypt aligned AES-ECB blocks without trailing padding (Tuya 3.4 key derivation)."""
+    if not data or len(data) % 16:
+        raise ValueError("Invalid raw block length")
+    return encrypt(key, data)[: len(data)]
+
+
+def pack_signal(
+    key: bytes, seq: int, cmd: int, payload: dict | bytes | None = None, *, version: str = "3.3",
+) -> bytes:
+    if version == "3.4":
+        raw = (
+            payload if isinstance(payload, bytes)
+            else (json.dumps(payload, separators=(",", ":")).encode() if payload is not None else b"")
+        )
+        if cmd in (7, 13):
+            raw = b"3.4" + bytes(12) + raw
+        body = encrypt(key, raw) if raw else b""
+        frame = struct.pack("!IIII", 0x55AA, seq, cmd, len(body) + 36) + body
+        return frame + hmac.digest(key, frame, hashlib.sha256) + struct.pack("!I", 0xAA55)
     body = encrypt(key, json.dumps(payload, separators=(",", ":")).encode()) if payload is not None else b""
     if cmd == 7:
         body = b"3.3" + bytes(12) + body
@@ -41,7 +60,40 @@ def pack_signal(key: bytes, seq: int, cmd: int, payload: dict | None = None) -> 
     return frame + struct.pack("!II", zlib.crc32(frame), 0xAA55)
 
 
-def unpack_signal(key: bytes, frame: bytes) -> tuple[int, dict]:
+def unpack_signal_bytes(key: bytes, frame: bytes, *, version: str = "3.4") -> tuple[int, bytes]:
+    if version != "3.4":
+        raise ValueError("Raw signal unpacking is only supported for protocol 3.4")
+    if len(frame) < 52:
+        raise ValueError("Short LAN frame")
+    prefix, _, cmd, length = struct.unpack_from("!IIII", frame)
+    if prefix != 0x55AA or not 36 <= length <= 1024 * 1024 or len(frame) != 16 + length:
+        raise ValueError("Invalid LAN frame")
+    suffix = struct.unpack_from("!I", frame, len(frame) - 4)[0]
+    if suffix != 0xAA55 or not hmac.compare_digest(
+        hmac.digest(key, frame[:-36], hashlib.sha256), frame[-36:-4],
+    ):
+        raise ValueError("Invalid LAN checksum")
+    body = frame[16:-36]
+    if len(body) >= 4 and (len(body) - 4) % 16 == 0:
+        body = body[4:]
+    if not body:
+        return cmd, b""
+    plain = decrypt(key, body)
+    return cmd, plain
+
+
+def unpack_signal(key: bytes, frame: bytes, *, version: str = "3.3") -> tuple[int, dict]:
+    if version == "3.4":
+        cmd, plain = unpack_signal_bytes(key, frame, version="3.4")
+        if plain.startswith(b"3.4"):
+            plain = plain[15:]
+        if not plain:
+            return cmd, {}
+        try:
+            value = json.loads(plain)
+        except ValueError:
+            return cmd, {}
+        return cmd, value if isinstance(value, dict) else {}
     if len(frame) < 24:
         raise ValueError("Short LAN frame")
     prefix, _, cmd, length = struct.unpack_from("!IIII", frame)
@@ -70,16 +122,52 @@ def seal(key: bytes, plain: bytes) -> bytes:
     return iv + encrypt(key, plain, iv)
 
 
-def open_media(key: bytes, data: bytes) -> tuple[int, bytes]:
+def open_media_packet(key: bytes, data: bytes) -> tuple[int, bytes, int | None, int]:
     if len(data) < 32:
         raise ValueError("Short media message")
     msg = decrypt(key, data[16:], data[:16])
     if len(msg) < 40 or msg[:4] == b"\x78\x56\x34\x12":
-        return 0, b""
+        return 0, b"", None, 0
     cmd = struct.unpack_from("<I", msg)[0]
+    timestamp_ms = struct.unpack_from("<Q", msg, 8)[0]
     sub = msg[32:]
-    offset = 16 if len(sub) >= 16 and struct.unpack_from("<I", sub)[0] == len(sub) - 4 else 8
-    return cmd, sub[offset:]
+    has_len_header = len(sub) >= 16 and struct.unpack_from("<I", sub)[0] == len(sub) - 4
+    # Only audio frames (0x10005) wrap RTP v2; video frames (0x10003) use raw Tuya sub-headers.
+    # Require a known G.711 payload type and a non-zero RTP SSRC (bytes 12..16), which is always
+    # zero in legacy <IQI headers regardless of 64-bit timestamp values.
+    if (
+        cmd == 0x10005
+        and has_len_header
+        and (sub[4] & 0xC0) == 0x80
+        and (sub[5] & 0x7F) in (0, 8)
+        and sub[12:16] != bytes(4)
+    ):
+        vpxcc = sub[4]
+        rtp_pt = sub[5] & 0x7F
+        offset = 16 + 4 * (vpxcc & 0x0F)
+        if offset > len(sub):
+            return 0, b"", None, 0
+        if vpxcc & 0x10:
+            if offset + 4 > len(sub):
+                return 0, b"", None, 0
+            ext_words = struct.unpack_from("!H", sub, offset + 2)[0]
+            offset += 4 + 4 * ext_words
+            if offset > len(sub):
+                return 0, b"", None, 0
+        end = len(sub)
+        if vpxcc & 0x20:
+            pad_len = sub[-1]
+            if pad_len == 0 or offset + pad_len > end:
+                return 0, b"", None, 0
+            end -= pad_len
+        return cmd, sub[offset:end], rtp_pt, timestamp_ms
+    offset = 16 if has_len_header else 8
+    return cmd, sub[offset:], None, timestamp_ms
+
+
+def open_media(key: bytes, data: bytes) -> tuple[int, bytes]:
+    cmd, payload, _, _ = open_media_packet(key, data)
+    return cmd, payload
 
 
 def authenticate(key: bytes, data: bytes) -> bytes:

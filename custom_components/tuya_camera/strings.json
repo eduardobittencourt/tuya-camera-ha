@@ -91,6 +91,21 @@
       },
       "wireless_awake": {
         "name": "Keep awake"
+      },
+      "cry_detection_switch": {
+        "name": "Cry detection"
+      },
+      "temp_min_switch": {
+        "name": "Low temperature alarm"
+      },
+      "temp_max_switch": {
+        "name": "High temperature alarm"
+      },
+      "temp_setting": {
+        "name": "Temperature alarm"
+      },
+      "ipc_lullaby": {
+        "name": "Lullaby"
       }
     },
     "select": {
@@ -119,6 +134,18 @@
       },
       "ipc_light_mode": {
         "name": "Light mode"
+      },
+      "ipc_lullaby_mode": {
+        "name": "Lullaby mode"
+      },
+      "ipc_lullaby_control": {
+        "name": "Lullaby control"
+      },
+      "ipc_lullaby_list": {
+        "name": "Lullaby track"
+      },
+      "ipc_lullaby_command": {
+        "name": "Lullaby playback"
       }
     },
     "number": {
@@ -133,6 +160,12 @@
       },
       "motion_interval": {
         "name": "Motion alarm interval"
+      },
+      "temp_min_cvalue": {
+        "name": "Low temperature threshold"
+      },
+      "temp_max_cvalue": {
+        "name": "High temperature threshold"
       }
     },
     "sensor": {
@@ -147,6 +180,18 @@
       },
       "sd_format_state": {
         "name": "SD formatting progress"
+      },
+      "sensor_temperature": {
+        "name": "Temperature"
+      },
+      "sensor_humidity": {
+        "name": "Humidity"
+      },
+      "crying_trans_phase": {
+        "name": "Cry translation phase"
+      },
+      "crying_trans_result": {
+        "name": "Cry translation result"
       }
     },
     "binary_sensor": {
@@ -158,6 +203,26 @@
       },
       "decibel_upload": {
         "name": "Sound"
+      },
+      "baby_cry_upload": {
+        "name": "Cry"
+      }
+    },
+    "button": {
+      "ptz_up": {
+        "name": "PTZ up"
+      },
+      "ptz_down": {
+        "name": "PTZ down"
+      },
+      "ptz_left": {
+        "name": "PTZ left"
+      },
+      "ptz_right": {
+        "name": "PTZ right"
+      },
+      "ptz_stop": {
+        "name": "PTZ stop"
       }
     }
   }

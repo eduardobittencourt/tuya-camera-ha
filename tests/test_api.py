@@ -85,3 +85,40 @@ async def test_media_provisioning_caches_only_device_password_and_reuses_it():
         data["cameras"] = cameras
         assert await TuyaCameraApi(None).async_prepare_local_media(data) == cameras
     client._call.assert_awaited_once_with("m.ipc.v4.rtc.config.get", {"devId": "camera"}, version="1.0")
+
+
+async def test_media_provisioning_records_public_audio_codec_from_skill():
+    client = AsyncMock()
+    client._call.return_value = {
+        "result": {
+            "password": "test-media",
+            "skill": json.dumps({"audios": [{"codecType": 105, "sampleRate": 8000, "channels": 1}]}),
+        }
+    }
+    data = {"application": "tuya_smart", "username": "test", "api_host": "a1.tuyaus.com", "sid": "sid",
+            "ecode": "ecode", "uid": "uid", "phone_device_id": "phone",
+            "cameras": [{"camera_id": "camera", "local": {"local_key": "test-lan-key1234", "schema": []}}]}
+    from unittest.mock import patch
+
+    with patch("custom_components.tuya_camera.api.TuyaPasswordClient.for_application", return_value=client):
+        cameras = await TuyaCameraApi(None).async_prepare_local_media(data)
+    assert cameras[0]["local"]["audio_codec"] == "PCMU/8000/1"
+
+
+async def test_media_provisioning_ignores_invalid_audio_metadata():
+    client = AsyncMock()
+    client._call.return_value = {
+        "result": {
+            "password": "test-media",
+            "skill": json.dumps({"audios": [{"codecType": 105, "sampleRate": "unknown", "channels": 1}]}),
+        }
+    }
+    data = {"application": "tuya_smart", "username": "test", "api_host": "a1.tuyaus.com", "sid": "sid",
+            "ecode": "ecode", "uid": "uid", "phone_device_id": "phone",
+            "cameras": [{"camera_id": "camera", "local": {"local_key": "test-lan-key1234", "schema": []}}]}
+    from unittest.mock import patch
+
+    with patch("custom_components.tuya_camera.api.TuyaPasswordClient.for_application", return_value=client):
+        cameras = await TuyaCameraApi(None).async_prepare_local_media(data)
+    assert cameras[0]["local"]["media_password"] == "test-media"
+    assert "audio_codec" not in cameras[0]["local"]

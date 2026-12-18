@@ -10,11 +10,17 @@ All camera protocols run as Python tasks inside `custom_components/tuya_camera`.
 Sessions are started on demand, shared among consumers and closed after the last
 consumer leaves, with a bounded shutdown grace.
 
-For supported protocol-3.3 devices, `media/lan.py` owns signaling and encrypted
-LAN media. `media/kcp.py` provides bounded message reassembly, ordering and
-retransmission. The entity adapter in `lan.py` shares that signaling session for
-camera reports and allowlisted controls. Other profiles use TinyTuya for controls.
-Periodic status refreshes must not interrupt a shared media session.
+For supported protocol-3.3 and protocol-3.4 devices, `media/lan.py` owns
+signaling and encrypted LAN media. `media/kcp.py` provides bounded message
+reassembly, ordering and retransmission. Always-on protocol-3.4 LAN cameras keep one shared
+persistent TCP 6668 signaling connection reused across DP controls and media
+sessions. Battery cameras and legacy 3.3 cameras open it on demand.
+Outside playback, wired 3.3 cameras use short connections for status and
+settings. Live event delivery on these cameras requires an active session.
+A cloud wake can precede a LAN retry without changing the playback transport. The entity adapter in `lan.py`
+shares that signaling session for camera reports and allowlisted controls. Other
+profiles use TinyTuya for controls. Periodic status refreshes are skipped while
+media is active and must not interrupt a shared media session.
 
 Cloud media uses `media/cloud.py`, the mobile API, MQTT and aiortc. H.264 RTP
 uses a narrowly isolated receiver hook; the H.265 path uses Tuya's data channel.
@@ -24,10 +30,14 @@ Cloud signaling can still be needed to wake a sleeping camera.
 ## Playback
 
 `media/rtsp.py` serves RTP over RTSP/TCP on loopback with random paths, ephemeral
-ports and bounded reader queues. Stalled readers are disconnected.
-`transcoder.py` runs HA's FFmpeg on demand: H.264 is copied, H.265 becomes H.264
-at 720p / 15 fps, and audio becomes AAC. Snapshots are fresh JPEG frames.
-A private MPEG-TS relay feeds Home Assistant Stream and its WebRTC provider.
+ports, bounded reader queues, detected audio codecs (`PCMU`/`PCMA`/`L16`), and
+`sprop-parameter-sets` when H.264 parameters are available. `media/h264.py`
+conservatively lowers overstated H.264 Main Level 5.1 SPS headers to 3.1 for
+supported 720p layouts without re-encoding so strict WebRTC decoders accept the
+stream. Stalled readers are disconnected. `transcoder.py` runs HA's FFmpeg on
+demand for streaming and snapshots: H.264 is copied, H.265 becomes H.264 at 720p
+/ 15 fps, and audio is normalized to AAC for Home Assistant HLS compatibility.
+Snapshots are fresh JPEG frames.
 
 ## Dependencies and compatibility
 

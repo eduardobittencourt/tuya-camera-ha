@@ -91,6 +91,21 @@
       },
       "wireless_awake": {
         "name": "Manter acordada"
+      },
+      "cry_detection_switch": {
+        "name": "Detecção de choro"
+      },
+      "temp_min_switch": {
+        "name": "Alerta de temperatura baixa"
+      },
+      "temp_max_switch": {
+        "name": "Alerta de temperatura alta"
+      },
+      "temp_setting": {
+        "name": "Alerta de temperatura"
+      },
+      "ipc_lullaby": {
+        "name": "Canção de ninar"
       }
     },
     "select": {
@@ -119,6 +134,18 @@
       },
       "ipc_light_mode": {
         "name": "Modo da luz"
+      },
+      "ipc_lullaby_mode": {
+        "name": "Modo da canção de ninar"
+      },
+      "ipc_lullaby_control": {
+        "name": "Controle da canção de ninar"
+      },
+      "ipc_lullaby_list": {
+        "name": "Faixa da canção de ninar"
+      },
+      "ipc_lullaby_command": {
+        "name": "Reprodução da canção de ninar"
       }
     },
     "number": {
@@ -133,6 +160,12 @@
       },
       "motion_interval": {
         "name": "Intervalo dos alarmes de movimento"
+      },
+      "temp_min_cvalue": {
+        "name": "Limite de temperatura baixa"
+      },
+      "temp_max_cvalue": {
+        "name": "Limite de temperatura alta"
       }
     },
     "sensor": {
@@ -147,6 +180,18 @@
       },
       "sd_format_state": {
         "name": "Progresso da formatação do SD"
+      },
+      "sensor_temperature": {
+        "name": "Temperatura"
+      },
+      "sensor_humidity": {
+        "name": "Umidade"
+      },
+      "crying_trans_phase": {
+        "name": "Fase da tradução de choro"
+      },
+      "crying_trans_result": {
+        "name": "Resultado da tradução de choro"
       }
     },
     "binary_sensor": {
@@ -158,6 +203,26 @@
       },
       "decibel_upload": {
         "name": "Som"
+      },
+      "baby_cry_upload": {
+        "name": "Choro"
+      }
+    },
+    "button": {
+      "ptz_up": {
+        "name": "PTZ cima"
+      },
+      "ptz_down": {
+        "name": "PTZ baixo"
+      },
+      "ptz_left": {
+        "name": "PTZ esquerda"
+      },
+      "ptz_right": {
+        "name": "PTZ direita"
+      },
+      "ptz_stop": {
+        "name": "PTZ parar"
       }
     }
   }

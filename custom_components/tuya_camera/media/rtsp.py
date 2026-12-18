@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import secrets
 import struct
 import time
 from collections.abc import Callable
 from contextlib import suppress
 from urllib.parse import urlsplit
+
+from .h264 import normalize_sps
 
 REQUEST_TIMEOUT = 65
 WRITE_TIMEOUT = 5
@@ -35,6 +38,7 @@ class MediaSource:
         self.ended = ended or (lambda failed: None)
         self.session = None
         self.consumers: set[asyncio.Queue] = set()
+        self._advertised_audio: dict[asyncio.Queue, str] = {}
         self.lock = asyncio.Lock()
         self.sequence = {"video": 0, "audio": 0}
         self.parameters: dict[int, bytes] = {}
@@ -79,6 +83,7 @@ class MediaSource:
     async def release(self, queue) -> None:
         async with self.lock:
             self.consumers.discard(queue)
+            self._advertised_audio.pop(queue, None)
             if not self.consumers:
                 await self._stop()
 
@@ -93,6 +98,7 @@ class MediaSource:
             self.session = None
             self.ended(failed)
         self.parameters.clear()
+        self._advertised_audio.clear()
         self.video_seen = False
         self.last_report = 0
 
@@ -115,6 +121,8 @@ class MediaSource:
                 return
             nal = payload[0] & 31
             if not self.hevc and nal in (7, 8):
+                if nal == 7:
+                    payload = normalize_sps(payload)
                 self.parameters[nal] = payload
             if not self.hevc and (nal == 5 or (nal == 28 and len(payload) > 1 and payload[1] & 0x9F == 0x85)):
                 for parameter in self.parameters.values():
@@ -127,21 +135,37 @@ class MediaSource:
             self._broadcast(kind, chunk, timestamp, marker and index == len(packets) - 1)
 
     def _broadcast(self, kind, payload, timestamp, marker):
+        current_audio = (
+            getattr(self.session, "audio_codec", self.audio_codec) if self.session else self.audio_codec
+        ) if kind == "audio" else None
+        if kind == "audio" and current_audio:
+            self.audio_codec = current_audio
         self.sequence[kind] += 1
         packet = rtp(payload, self.sequence[kind], timestamp, kind, marker)
         for queue in self.consumers:
+            if kind == "audio":
+                advertised = self._advertised_audio.get(queue)
+                if advertised is not None and advertised != current_audio:
+                    continue
             if queue.full():
                 queue.get_nowait()
                 queue.put_nowait(None)  # Disconnect a slow reader rather than growing memory.
             else:
                 queue.put_nowait((kind, packet))
 
-    def sdp(self, base: str) -> str:
+    def sdp(self, base: str, queue: asyncio.Queue | None = None) -> str:
+        audio_codec = getattr(self.session, "audio_codec", self.audio_codec) if self.session else self.audio_codec
+        if queue is not None:
+            self._advertised_audio[queue] = audio_codec
+        fmtp = "a=fmtp:96 packetization-mode=1"
+        if not self.hevc and 7 in self.parameters and 8 in self.parameters:
+            sprop = ",".join(base64.b64encode(self.parameters[nal]).decode() for nal in (7, 8))
+            fmtp += f";sprop-parameter-sets={sprop}"
         return "\r\n".join(("v=0", "o=- 1 1 IN IP4 127.0.0.1", "s=Tuya Camera", "t=0 0", "a=control:*",
                              "m=video 0 RTP/AVP 96", f"a=rtpmap:96 {'H265' if self.hevc else 'H264'}/90000",
-                             *( [] if self.hevc else ["a=fmtp:96 packetization-mode=1"] ),
+                             *( [] if self.hevc else [fmtp] ),
                              f"a=control:{base}/video", "m=audio 0 RTP/AVP 97",
-                             f"a=rtpmap:97 {self.audio_codec}", f"a=control:{base}/audio", ""))
+                             f"a=rtpmap:97 {audio_codec}", f"a=control:{base}/audio", ""))
 
 
 class RtspServer:
@@ -254,7 +278,7 @@ class RtspConnection:
             if not acquisition.cancelled() and acquisition.exception() is None:
                 self.queue = acquisition.result()
         await self.response(seq, headers={"Content-Type": "application/sdp", "Content-Base": url.rstrip("/") + "/"},
-                            body=self.source.sdp(url.rstrip("/")))
+                            body=self.source.sdp(url.rstrip("/"), queue=self.queue))
         return True
 
     async def setup(self, seq, path, headers):

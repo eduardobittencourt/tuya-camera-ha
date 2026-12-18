@@ -12,7 +12,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     for camera in entry.data[CONF_CAMERAS]:
         local = entry.runtime_data.local_cameras[camera["camera_id"]]
         entities.append(CameraBinarySensor(entry, camera, "lan_connection", "LAN connection"))
-        for code, name in (("movement_detect_pic", "Motion"), ("decibel_upload", "Sound")):
+        for code, name in (("movement_detect_pic", "Motion"), ("decibel_upload", "Sound"), ("baby_cry_upload", "Cry")):
             if code in local.schema:
                 entity = CameraBinarySensor(entry, camera, code, name)
                 if local.on_demand:
@@ -46,7 +46,11 @@ class CameraBinarySensor(LocalEntity, BinarySensorEntity):
     def is_on(self) -> bool:
         if self.code == "lan_connection":
             return self.local.connected
-        return self.local.motion if self.code == "movement_detect_pic" else self.local.sound
+        if self.code == "movement_detect_pic":
+            return self.local.motion
+        if self.code == "baby_cry_upload":
+            return self.local.cry
+        return self.local.sound
 
     @property
     def extra_state_attributes(self) -> dict:
