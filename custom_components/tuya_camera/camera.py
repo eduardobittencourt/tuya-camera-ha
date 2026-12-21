@@ -15,6 +15,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import RuntimeData, status_signal
 from .const import CONF_CAMERAS, DOMAIN
+from .media.rtsp import G711_CODECS
 
 
 async def async_setup_entry(
@@ -95,9 +96,9 @@ class TuyaCamera(Camera):
             source.get("transport") == "lan"
             and source.get("persistent")
             and source.get("hevc") is False
-            and source.get("audio_codec") in ("PCMU/8000/1", "PCMA/8000/1")
+            and source.get("audio_codec") in G711_CODECS
         ):
-            return self._runtime.media.source_url(self._camera_id)
+            return self._runtime.media.direct_url(self._camera_id)
         return self._runtime.relays[self._camera_id].url
 
     async def async_create_stream(self) -> Stream | None:

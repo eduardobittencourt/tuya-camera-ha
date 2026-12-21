@@ -37,7 +37,7 @@ async def inspect_webrtc(source, ffmpeg, tmp_path, audio="opus"):
     go2rtc = os.environ.get("TEST_GO2RTC_BINARY")
     receiver = os.environ.get("TEST_WEBRTC_PROBE")
     if not go2rtc or not receiver:
-        return
+        pytest.skip("Set TEST_GO2RTC_BINARY and TEST_WEBRTC_PROBE to verify WebRTC playback")
     api_port, rtsp_port, rtc_port = free_port(), free_port(), free_port()
     config = tmp_path / "go2rtc.yml"
     config.write_text(json.dumps({
@@ -77,6 +77,17 @@ async def inspect_webrtc(source, ffmpeg, tmp_path, audio="opus"):
         if probe is not None:
             await stop_process(probe)
         await stop_process(server)
+
+
+def inspect_hls_segment(segment):
+    import av
+    fragment = segment.init + b"".join(part.data for part in segment.parts)
+    with av.open(io.BytesIO(fragment)) as container:
+        assert container.streams.video[0].codec_context.name == "h264"
+        assert container.streams.audio[0].codec_context.name == "aac"
+        assert any(container.decode(video=0))
+    with av.open(io.BytesIO(fragment)) as container:
+        assert any(container.decode(audio=0))
 
 
 def inspect_stream(url):
@@ -162,7 +173,7 @@ async def test_synthetic_camera_delivers_video_audio_and_fresh_snapshot(codec, t
         assert await async_setup_component(hass, "stream", {})
         assert await async_setup_component(hass, "camera", {})
         media = SimpleNamespace(
-            ready=True, auth_required=False, camera_status={}, source_url=lambda _: source,
+            ready=True, auth_required=False, camera_status={}, direct_url=lambda _: source,
             sources={"cam": {"transport": "lan", "persistent": True, "hevc": codec == "libx265",
                              "audio_codec": "PCMU/8000/1"}},
         )
@@ -178,14 +189,7 @@ async def test_synthetic_camera_delivers_video_audio_and_fresh_snapshot(codec, t
             while not any(segment.complete for segment in output.get_segments()):
                 await asyncio.sleep(.1)
         segment = next(segment for segment in output.get_segments() if segment.complete)
-        import av
-        fragment = segment.init + b"".join(part.data for part in segment.parts)
-        with av.open(io.BytesIO(fragment)) as container:
-            assert container.streams.video[0].codec_context.name == "h264"
-            assert container.streams.audio[0].codec_context.name == "aac"
-            assert any(container.decode(video=0))
-        with av.open(io.BytesIO(fragment)) as container:
-            assert any(container.decode(audio=0))
+        await asyncio.to_thread(inspect_hls_segment, segment)
         await stream.remove_provider(output)
         stream = None
         await inspect_webrtc(relay.url, ffmpeg, tmp_path)

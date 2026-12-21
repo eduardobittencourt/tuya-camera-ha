@@ -6,7 +6,7 @@
 
 All camera protocols run as Python tasks inside `custom_components/tuya_camera`.
 `api.py` and the vendored mobile client handle account login and provisioning.
-`media/runtime.py` owns account-scoped camera sessions and a private RTSP server.
+`media/runtime.py` owns account-scoped camera sessions and private RTSP listeners.
 Sessions are started on demand, shared among consumers and closed after the last
 consumer leaves, with a bounded shutdown grace.
 
@@ -38,8 +38,15 @@ stream. Stalled readers are disconnected.
 
 For persistent LAN cameras with H.264 and known mono PCMU or PCMA at 8 kHz,
 `stream_source()` gives WebRTC providers and other direct consumers the private
-RTSP source. Other profiles and unknown codecs use the FFmpeg relay. The next
-request can use a newly detected codec without changing an active reader's SDP.
+RTSP source. Each persistent camera has a separate loopback listener with four
+direct connection slots. These connections cannot exhaust the internal RTSP
+listener used for snapshots, recordings and HLS, even before RTSP negotiation.
+
+Other profiles and unknown codecs use the FFmpeg relay. If a camera switches
+to L16 after a direct URL was issued, new source lookups select the relay.
+Readers reusing that URL receive PCMU for L16. If audio changes during playback,
+the direct reader keeps its negotiated G.711 format through sample conversion.
+Matching G.711 packets pass through unchanged.
 
 Home Assistant's HLS and recording worker drops G.711 audio. The camera's
 `async_create_stream()` therefore always uses the AAC relay and shares one
@@ -52,7 +59,7 @@ to H.264 at 720p / 15 fps. Snapshots are fresh JPEG frames.
 The integration manifest is authoritative for runtime dependency versions.
 The vendored mobile client handles account API access; TinyTuya handles relevant
 local-control profiles, Paho MQTT handles signaling, and aiortc/aioice handle
-WebRTC. HA provides FFmpeg and Stream.
+WebRTC. HA provides FFmpeg, Stream and the audioop-lts G.711 conversion routines.
 
 The aiortc requirement is pinned to an immutable upstream commit for PyAV
 compatibility. Installation requires GitHub and Python package-index access;

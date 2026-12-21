@@ -35,6 +35,7 @@ class MediaRuntime:
         self._starting_media: dict[str, int] = {}
         self._missed_refreshes: dict[str, int] = {}
         self.server = None
+        self.direct_servers: dict[str, RtspServer] = {}
         self.configs = {}
         self.account = CloudAccount(session, data, self._reauth)
 
@@ -99,6 +100,13 @@ class MediaRuntime:
                 self.media[cid].finish_snapshot = self._finish_snapshot
         self.server = RtspServer({self.sources[cid]["path"]: source for cid, source in self.media.items()})
         await self.server.start()
+        # Separate admission even before DESCRIBE, when the camera path is unknown.
+        for cid in self.persistent_cameras:
+            path = "/" + secrets.token_urlsafe(24)
+            self.sources[cid]["direct_path"] = path
+            server = RtspServer({path: self.media[cid]}, direct=True)
+            self.direct_servers[cid] = server
+            await server.start()
         self.ready = True
         self.on_change()
 
@@ -159,6 +167,10 @@ class MediaRuntime:
 
     def source_url(self, camera_id):
         return f"rtsp://127.0.0.1:{self.server.port}{self.sources[camera_id]['path']}"
+
+    def direct_url(self, camera_id: str) -> str:
+        server = self.direct_servers[camera_id]
+        return f"rtsp://127.0.0.1:{server.port}{self.sources[camera_id]['direct_path']}"
 
     def _lan_session(self, camera, packet, signaling=None):
         cid = camera["camera_id"]
@@ -444,6 +456,8 @@ class MediaRuntime:
 
     async def stop(self):
         self.ready = False
+        await asyncio.gather(*(server.stop() for server in self.direct_servers.values()))
+        self.direct_servers.clear()
         if self.server:
             await self.server.stop()
             self.server = None

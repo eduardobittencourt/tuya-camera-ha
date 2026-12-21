@@ -31,7 +31,7 @@ from custom_components.tuya_camera.media.rtsp import MediaSource, RtspServer
 from custom_components.tuya_camera.media.runtime import MediaRuntime
 from custom_components.tuya_camera.transcoder import FfmpegRelay
 
-from .test_media import inspect_webrtc
+from .test_media import inspect_hls_segment, inspect_webrtc
 
 pytestmark = pytest.mark.media
 KEY = b"0123456789abcdef"
@@ -313,8 +313,19 @@ async def inspect_shared_playback(hass, entity, runtime, ffmpeg, tmp_path, codec
         session = runtime.media["synthetic34"].session
         assert session is not None
         url = await entity.stream_source()
-        assert url == runtime.source_url("synthetic34")
+        assert url == runtime.direct_url("synthetic34")
+        assert url != runtime.source_url("synthetic34")
+        before = output.last_sequence
         await inspect_webrtc(url, ffmpeg, tmp_path, codec)
+        # Require a whole new segment even if HLS advanced during the probe.
+        after = max(before, output.last_sequence)
+        async with asyncio.timeout(35):
+            while True:
+                fresh = next((s for s in output.get_segments() if s.sequence > after and s.complete), None)
+                if fresh:
+                    break
+                await asyncio.sleep(.05)
+        await asyncio.to_thread(inspect_hls_segment, fresh)
         assert runtime.media["synthetic34"].session is session
     finally:
         await stream.remove_provider(output)
