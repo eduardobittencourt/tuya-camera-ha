@@ -6,6 +6,7 @@ import os
 import socket
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from homeassistant.components.stream.const import HLS_PROVIDER
@@ -173,7 +174,7 @@ async def test_synthetic_camera_delivers_video_audio_and_fresh_snapshot(codec, t
         assert await async_setup_component(hass, "stream", {})
         assert await async_setup_component(hass, "camera", {})
         media = SimpleNamespace(
-            ready=True, auth_required=False, camera_status={}, direct_url=lambda _: source,
+            ready=True, auth_required=False, camera_status={}, direct_url=AsyncMock(return_value=source),
             sources={"cam": {"transport": "lan", "persistent": True, "hevc": codec == "libx265",
                              "audio_codec": "PCMU/8000/1"}},
         )

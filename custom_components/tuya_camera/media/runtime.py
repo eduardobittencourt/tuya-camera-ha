@@ -35,6 +35,7 @@ class MediaRuntime:
         self._starting_media: dict[str, int] = {}
         self._missed_refreshes: dict[str, int] = {}
         self.server = None
+        self._direct_lock = asyncio.Lock()
         self.direct_servers: dict[str, RtspServer] = {}
         self.configs = {}
         self.account = CloudAccount(session, data, self._reauth)
@@ -100,13 +101,6 @@ class MediaRuntime:
                 self.media[cid].finish_snapshot = self._finish_snapshot
         self.server = RtspServer({self.sources[cid]["path"]: source for cid, source in self.media.items()})
         await self.server.start()
-        # Separate admission even before DESCRIBE, when the camera path is unknown.
-        for cid in self.persistent_cameras:
-            path = "/" + secrets.token_urlsafe(24)
-            self.sources[cid]["direct_path"] = path
-            server = RtspServer({path: self.media[cid]}, direct=True)
-            self.direct_servers[cid] = server
-            await server.start()
         self.ready = True
         self.on_change()
 
@@ -168,9 +162,24 @@ class MediaRuntime:
     def source_url(self, camera_id):
         return f"rtsp://127.0.0.1:{self.server.port}{self.sources[camera_id]['path']}"
 
-    def direct_url(self, camera_id: str) -> str:
-        server = self.direct_servers[camera_id]
-        return f"rtsp://127.0.0.1:{server.port}{self.sources[camera_id]['direct_path']}"
+    async def direct_url(self, camera_id: str) -> str | None:
+        """Bind only for eligible viewers. Leave the relay usable on failure."""
+        async with self._direct_lock:
+            if not self.ready or camera_id not in self.persistent_cameras:
+                return None
+            server = self.direct_servers.get(camera_id)
+            if server is None:
+                path = "/" + secrets.token_urlsafe(24)
+                server = RtspServer({path: self.media[camera_id]}, direct=True)
+                try:
+                    await server.start()
+                except OSError:
+                    return None
+                self.direct_servers[camera_id] = server
+                self.sources[camera_id]["direct_path"] = path
+            if not self.ready or not server.available:
+                return None
+            return f"rtsp://127.0.0.1:{server.port}{self.sources[camera_id]['direct_path']}"
 
     def _lan_session(self, camera, packet, signaling=None):
         cid = camera["camera_id"]
@@ -456,8 +465,9 @@ class MediaRuntime:
 
     async def stop(self):
         self.ready = False
-        await asyncio.gather(*(server.stop() for server in self.direct_servers.values()))
-        self.direct_servers.clear()
+        async with self._direct_lock:
+            await asyncio.gather(*(server.stop() for server in self.direct_servers.values()))
+            self.direct_servers.clear()
         if self.server:
             await self.server.stop()
             self.server = None

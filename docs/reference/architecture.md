@@ -38,9 +38,11 @@ stream. Stalled readers are disconnected.
 
 For persistent LAN cameras with H.264 and known mono PCMU or PCMA at 8 kHz,
 `stream_source()` gives WebRTC providers and other direct consumers the private
-RTSP source. Each persistent camera has a separate loopback listener with four
-direct connection slots. These connections cannot exhaust the internal RTSP
-listener used for snapshots, recordings and HLS, even before RTSP negotiation.
+RTSP source. The first eligible request opens a separate loopback listener for
+that camera. Up to eight pending connections have five seconds each to send
+a DESCRIBE with the correct path before claiming one of four viewing slots.
+If binding fails or either limit is reached, new source lookups return the
+relay URL. Snapshots, recordings and HLS use an independent internal listener.
 
 Other profiles and unknown codecs use the FFmpeg relay. If a camera switches
 to L16 after a direct URL was issued, new source lookups select the relay.

@@ -87,18 +87,25 @@ class TuyaCamera(Camera):
 
         self.async_on_remove(async_dispatcher_connect(self.hass, status_signal(self._entry.entry_id), changed))
 
-    async def stream_source(self) -> str | None:
-        """Offer native H.264/G.711 to WebRTC providers and direct consumers."""
-        if not self.available:
-            return None
+    def _supports_direct_playback(self) -> bool:
         source = self._runtime.media.sources.get(self._camera_id, {})
-        if (
+        return (
             source.get("transport") == "lan"
             and source.get("persistent")
             and source.get("hevc") is False
             and source.get("audio_codec") in G711_CODECS
-        ):
-            return self._runtime.media.direct_url(self._camera_id)
+        )
+
+    async def stream_source(self) -> str | None:
+        """Offer native H.264/G.711 to WebRTC providers and direct consumers."""
+        if not self.available:
+            return None
+        if self._supports_direct_playback():
+            url = await self._runtime.media.direct_url(self._camera_id)
+            if not self.available:
+                return None
+            if url and self._supports_direct_playback():
+                return url
         return self._runtime.relays[self._camera_id].url
 
     async def async_create_stream(self) -> Stream | None:

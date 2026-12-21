@@ -313,7 +313,7 @@ async def inspect_shared_playback(hass, entity, runtime, ffmpeg, tmp_path, codec
         session = runtime.media["synthetic34"].session
         assert session is not None
         url = await entity.stream_source()
-        assert url == runtime.direct_url("synthetic34")
+        assert url == await runtime.direct_url("synthetic34")
         assert url != runtime.source_url("synthetic34")
         before = output.last_sequence
         await inspect_webrtc(url, ffmpeg, tmp_path, codec)

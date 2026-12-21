@@ -16,7 +16,12 @@ from .h264 import normalize_sps
 
 MAX_RTSP_CLIENTS = 32
 MAX_DIRECT_CLIENTS = 4
-G711_CODECS = ("PCMU/8000/1", "PCMA/8000/1")
+MAX_PENDING_DIRECT = 8
+DIRECT_HANDSHAKE_TIMEOUT = 5
+PCMU_MONO_8K = "PCMU/8000/1"
+PCMA_MONO_8K = "PCMA/8000/1"
+L16_MONO_8K = "L16/8000/1"
+G711_CODECS = (PCMU_MONO_8K, PCMA_MONO_8K)
 REQUEST_TIMEOUT = 65
 WRITE_TIMEOUT = 5
 
@@ -28,15 +33,15 @@ def rtp(payload: bytes, sequence: int, timestamp: int, kind: str, marker: bool =
 
 def _adapt_g711(payload: bytes, source: str, target: str) -> bytes | None:
     """Keep a direct reader's negotiated 8 kHz mono format after a codec change."""
-    if source == "L16/8000/1" and len(payload) % 2 == 0:
+    if source == L16_MONO_8K and len(payload) % 2 == 0:
         pcm = audioop.byteswap(payload, 2) if sys.byteorder == "little" else payload
-    elif source == "PCMU/8000/1":
+    elif source == PCMU_MONO_8K:
         pcm = audioop.ulaw2lin(payload, 2)
-    elif source == "PCMA/8000/1":
+    elif source == PCMA_MONO_8K:
         pcm = audioop.alaw2lin(payload, 2)
     else:
         return None
-    return audioop.lin2ulaw(pcm, 2) if target == "PCMU/8000/1" else audioop.lin2alaw(pcm, 2)
+    return audioop.lin2ulaw(pcm, 2) if target == PCMU_MONO_8K else audioop.lin2alaw(pcm, 2)
 
 
 def h264_payloads(nal: bytes):
@@ -64,7 +69,7 @@ class MediaSource:
         self.monitor: asyncio.Task | None = None
         self.finish_snapshot: Callable | None = None
         self.hevc = False
-        self.audio_codec = "L16/8000/1"
+        self.audio_codec = L16_MONO_8K
         self.video_seen = False
         self.last_report = 0
 
@@ -85,7 +90,7 @@ class MediaSource:
                 if self.session is None:
                     self.session = await self.factory(self.packet)
                     self.hevc = getattr(self.session, "hevc", False)
-                    self.audio_codec = getattr(self.session, "audio_codec", "L16/8000/1")
+                    self.audio_codec = getattr(self.session, "audio_codec", L16_MONO_8K)
                     self.monitor = asyncio.create_task(self._watch())
             except BaseException:
                 self.consumers.discard(queue)
@@ -195,7 +200,7 @@ class MediaSource:
         if queue is not None:
             if queue in self._direct and audio_codec not in G711_CODECS:
                 # A cached direct URL can outlive the last G.711 observation.
-                audio_codec = "PCMU/8000/1"
+                audio_codec = PCMU_MONO_8K
             self._advertised_audio[queue] = audio_codec
         fmtp = "a=fmtp:96 packetization-mode=1"
         if not self.hevc and 7 in self.parameters and 8 in self.parameters:
@@ -218,13 +223,26 @@ class RtspServer:
         self.server: asyncio.Server | None = None
         self.tasks: set[asyncio.Task] = set()
         self.clients: set[asyncio.Task] = set()
+        self.pending: set[asyncio.Task] = set()
+
+    @property
+    def available(self) -> bool:
+        return len(self.clients) < self.limit and len(self.pending) < MAX_PENDING_DIRECT
 
     @property
     def port(self):
         return self.server.sockets[0].getsockname()[1]
 
     async def start(self):
-        self.server = await asyncio.start_server(self._accept, "127.0.0.1", 0, limit=32768)
+        # Own the bound socket before start_serving yields to a cancellable caller.
+        self.server = await asyncio.start_server(
+            self._accept, "127.0.0.1", 0, limit=32768, start_serving=False,
+        )
+        try:
+            await self.server.start_serving()
+        except BaseException:
+            await self.stop()
+            raise
 
     async def stop(self):
         if self.server:
@@ -239,17 +257,38 @@ class RtspServer:
         if not self.direct:  # Only the internal listener owns the shared sources.
             await asyncio.gather(*(source.stop() for source in self.sources.values()))
 
+    async def _negotiate_direct(self, connection, task):
+        """Bound all requests before a valid DESCRIBE by one deadline."""
+        self.pending.add(task)
+        async with asyncio.timeout(DIRECT_HANDSHAKE_TIMEOUT) as deadline:
+            def admit() -> bool:
+                if len(self.clients) >= self.limit:
+                    return False
+                self.pending.remove(task)
+                self.clients.add(task)
+                deadline.reschedule(None)
+                return True
+
+            connection.admit = admit
+            await connection.run()
+
     async def _accept(self, reader, writer):
         task = asyncio.current_task()
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         try:
-            if len(self.clients) < self.limit:
+            if len(self.pending) >= MAX_PENDING_DIRECT:
+                return
+            connection = RtspConnection(self.sources, reader, writer, direct=self.direct)
+            if self.direct:
+                with suppress(TimeoutError):
+                    await self._negotiate_direct(connection, task)
+            elif len(self.clients) < self.limit:
                 self.clients.add(task)
-                connection = RtspConnection(self.sources, reader, writer, direct=self.direct)
                 connection.release_slot = lambda: self.clients.discard(task)
                 await connection.run()
         finally:
+            self.pending.discard(task)
             self.clients.discard(task)
             writer.close()
             with suppress(OSError, TimeoutError):
@@ -266,6 +305,7 @@ class RtspConnection:
         self.source = self.queue = self.sender = None
         self.channels = {}
         self.snapshot = False
+        self.admit: Callable[[], bool] | None = None
         self.release_slot: Callable[[], None] | None = None
         self.session = secrets.token_hex(12)
         self.lock = asyncio.Lock()
@@ -313,6 +353,9 @@ class RtspConnection:
     async def describe(self, seq, url, base_path):
         if self.source is not None or base_path not in self.sources:
             await self.response(seq, 404)
+            return False
+        if self.admit and not self.admit():
+            await self.response(seq, 503)
             return False
         self.source = self.sources[base_path]
         acquisition = asyncio.create_task(self.source.acquire(direct=self.direct))
