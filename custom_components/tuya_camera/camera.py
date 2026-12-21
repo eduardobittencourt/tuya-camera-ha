@@ -1,11 +1,13 @@
 """Native camera entities backed by the Python media sessions."""
 from __future__ import annotations
 
+import asyncio
 import time
 from contextlib import suppress
 from datetime import UTC, datetime
 
-from homeassistant.components.camera import Camera, CameraEntityFeature
+from homeassistant.components.camera import Camera, CameraEntityFeature, get_dynamic_camera_stream_settings
+from homeassistant.components.stream import Stream, create_stream
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
@@ -32,6 +34,7 @@ class TuyaCamera(Camera):
         self._entry = entry
         self._runtime: RuntimeData = entry.runtime_data
         self._camera_id = camera["camera_id"]
+        self._stream_creation_lock = asyncio.Lock()
         self._battery = any(dp.get("code") == "wireless_electricity"
                             for dp in camera.get("local", {}).get("schema", []))
         self._attr_unique_id = f"{self._camera_id}_camera"
@@ -84,9 +87,36 @@ class TuyaCamera(Camera):
         self.async_on_remove(async_dispatcher_connect(self.hass, status_signal(self._entry.entry_id), changed))
 
     async def stream_source(self) -> str | None:
+        """Offer native H.264/G.711 to WebRTC providers and direct consumers."""
         if not self.available:
             return None
+        source = self._runtime.media.sources.get(self._camera_id, {})
+        if (
+            source.get("transport") == "lan"
+            and source.get("persistent")
+            and source.get("hevc") is False
+            and source.get("audio_codec") in ("PCMU/8000/1", "PCMA/8000/1")
+        ):
+            return self._runtime.media.source_url(self._camera_id)
         return self._runtime.relays[self._camera_id].url
+
+    async def async_create_stream(self) -> Stream | None:
+        """Share one AAC relay stream for HA's HLS and recording worker."""
+        # Camera's default implementation uses stream_source(), but the stream
+        # worker drops G.711 audio. Keep the two sources independent during playback.
+        async with self._stream_creation_lock:
+            if self.stream is None:
+                if not self.available:
+                    return None
+                self.stream = create_stream(
+                    self.hass,
+                    self._runtime.relays[self._camera_id].url,
+                    options=self.stream_options,
+                    dynamic_stream_settings=await get_dynamic_camera_stream_settings(self.hass, self.entity_id),
+                    stream_label=self.entity_id,
+                )
+                self.stream.set_update_callback(self.async_write_ha_state)
+            return self.stream
 
     async def async_camera_image(self, width=None, height=None) -> bytes | None:
         if not self.available:

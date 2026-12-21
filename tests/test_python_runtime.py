@@ -455,7 +455,7 @@ async def test_runtime_selects_lan_for_34_wired_camera_offline_and_reuses_signal
     assert not runtime.signalings
 
 
-async def test_camera_stream_source_keeps_aac_relay_for_ha_hls_compatibility():
+async def test_camera_routes_native_audio_without_changing_ha_stream(hass):
     from custom_components.tuya_camera.camera import TuyaCamera
 
     entry = Mock()
@@ -468,14 +468,48 @@ async def test_camera_stream_source_keeps_aac_relay_for_ha_hls_compatibility():
     entry.runtime_data = runtime
     camera = TuyaCamera(entry, {"camera_id": "cam", "camera_name": "Baby"})
 
-    for source in (
-        {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "PCMU/8000/1"},
-        {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "PCMA/8000/1"},
-        {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "L16/8000/1"},
-        {"transport": "lan", "persistent": False, "hevc": False, "audio_codec": "PCMU/8000/1"},
-    ):
-        runtime.media.sources = {"cam": source}
-        assert await camera.stream_source() == "http://127.0.0.1:8888/cam.ts"
+    camera.hass = hass
+    camera.entity_id = "camera.synthetic"
+    relay_url = runtime.relays["cam"].url
+    profile = {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "PCMU/8000/1"}
+    runtime.media.sources = {"cam": profile}
+    runtime.media.ready = False
+    assert await camera.stream_source() is None
+    assert await camera.async_create_stream() is None
+    runtime.media.ready = True
+
+    # Hold HA's preference lookup open while a direct consumer requests the URL.
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    settings = Mock()
+
+    async def preferences(_hass, _entity_id):
+        started.set()
+        await resume.wait()
+        return settings
+
+    with patch("custom_components.tuya_camera.camera.get_dynamic_camera_stream_settings", preferences), \
+         patch("custom_components.tuya_camera.camera.create_stream") as create:
+        first = asyncio.create_task(camera.async_create_stream())
+        await asyncio.wait_for(started.wait(), 2)
+        second = asyncio.create_task(camera.async_create_stream())
+        try:
+            assert await camera.stream_source() == runtime.media.source_url.return_value
+        finally:
+            resume.set()
+        streams = await asyncio.gather(first, second)
+        assert streams == [create.return_value, create.return_value]
+        create.assert_called_once_with(hass, relay_url, options=camera.stream_options,
+                                       dynamic_stream_settings=settings, stream_label=camera.entity_id)
+        camera.stream.set_update_callback.assert_called_once_with(camera.async_write_ha_state)
+
+    for attrs in ({"persistent": False}, {"transport": "cloud"}, {"hevc": True}, {"hevc": None},
+                  {"audio_codec": "L16/8000/1"}, {"audio_codec": "PCMU/16000/1"}, {"audio_codec": ""}):
+        runtime.media.sources["cam"] = {**profile, **attrs}
+        assert await camera.stream_source() == relay_url
+    runtime.media.sources["cam"] = {**profile, "audio_codec": "PCMA/8000/1"}
+    assert await camera.stream_source() == runtime.media.source_url.return_value
+    assert await camera.async_create_stream() is streams[0]
 
 
 async def test_runtime_invalidates_shared_signaling_on_startup_timeout_and_suppresses_refresh(socket_enabled):

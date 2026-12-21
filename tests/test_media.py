@@ -5,13 +5,13 @@ import json
 import os
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from homeassistant.components.camera import DynamicStreamSettings
-from homeassistant.components.stream import create_stream
 from homeassistant.components.stream.const import HLS_PROVIDER
 from homeassistant.setup import async_setup_component
 
+from custom_components.tuya_camera.camera import TuyaCamera
 from custom_components.tuya_camera.process import stop_process
 from custom_components.tuya_camera.transcoder import FfmpegRelay
 
@@ -32,8 +32,8 @@ def free_port():
         return probe.getsockname()[1]
 
 
-async def inspect_webrtc(relay, ffmpeg, tmp_path):
-    """Use HA's two-source go2rtc arrangement and receive actual WebRTC RTP."""
+async def inspect_webrtc(source, ffmpeg, tmp_path, audio="opus"):
+    """Exercise HA's Opus fallback or the card's single native source."""
     go2rtc = os.environ.get("TEST_GO2RTC_BINARY")
     receiver = os.environ.get("TEST_WEBRTC_PROBE")
     if not go2rtc or not receiver:
@@ -48,7 +48,7 @@ async def inspect_webrtc(relay, ffmpeg, tmp_path):
             "filters": {"loopback": True, "ips": ["127.0.0.1"], "networks": ["udp4"]},
         },
         "ffmpeg": {"bin": ffmpeg},
-        "streams": {"camera": [relay.url, "ffmpeg:camera#audio=opus#query=log_level=debug"]},
+        "streams": {"camera": [source, "ffmpeg:camera#audio=opus#query=log_level=debug"] if audio == "opus" else [source]},
     }))
     server = await asyncio.create_subprocess_exec(
         go2rtc, "-config", str(config), stdout=asyncio.subprocess.DEVNULL,
@@ -66,13 +66,13 @@ async def inspect_webrtc(relay, ffmpeg, tmp_path):
                 except OSError:
                     await asyncio.sleep(.05)
         probe = await asyncio.create_subprocess_exec(
-            receiver, str(api_port),
+            receiver, str(api_port), "--audio", audio,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
         )
         async with asyncio.timeout(60):
             stdout, stderr = await probe.communicate()
         assert probe.returncode == 0, stderr.decode()
-        assert b"H.264 video and Opus audio" in stdout
+        assert f"H.264 video and {audio} audio".lower().encode() in stdout.lower()
     finally:
         if probe is not None:
             await stop_process(probe)
@@ -160,7 +160,18 @@ async def test_synthetic_camera_delivers_video_audio_and_fresh_snapshot(codec, t
         assert activity[-1] is False
         await asyncio.to_thread(inspect_stream, relay.url)
         assert await async_setup_component(hass, "stream", {})
-        stream = create_stream(hass, relay.url, {}, DynamicStreamSettings())
+        assert await async_setup_component(hass, "camera", {})
+        media = SimpleNamespace(
+            ready=True, auth_required=False, camera_status={}, source_url=lambda _: source,
+            sources={"cam": {"transport": "lan", "persistent": True, "hevc": codec == "libx265",
+                             "audio_codec": "PCMU/8000/1"}},
+        )
+        entry = SimpleNamespace(runtime_data=SimpleNamespace(media=media, relays={"cam": relay}))
+        camera = TuyaCamera(entry, {"camera_id": "cam", "camera_name": "Synthetic"})
+        camera.hass = hass
+        camera.entity_id = "camera.synthetic"
+        stream = await camera.async_create_stream()
+        assert stream is not None
         output = stream.add_provider(HLS_PROVIDER)
         await stream.start()
         async with asyncio.timeout(40):
@@ -173,9 +184,11 @@ async def test_synthetic_camera_delivers_video_audio_and_fresh_snapshot(codec, t
             assert container.streams.video[0].codec_context.name == "h264"
             assert container.streams.audio[0].codec_context.name == "aac"
             assert any(container.decode(video=0))
+        with av.open(io.BytesIO(fragment)) as container:
+            assert any(container.decode(audio=0))
         await stream.remove_provider(output)
         stream = None
-        await inspect_webrtc(relay, ffmpeg, tmp_path)
+        await inspect_webrtc(relay.url, ffmpeg, tmp_path)
         image = await relay.snapshot()
         assert image
         assert image.startswith(b"\xff\xd8")

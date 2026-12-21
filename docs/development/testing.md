@@ -82,7 +82,9 @@ versions and downloads. Its checksum-pinned FFmpeg wheel is test tooling only.
 The synthetic WebRTC probe takes the go2rtc API **port**, not a URL:
 `scripts/webrtc_probe.py 1984`. It always posts to
 `http://127.0.0.1:PORT/api/webrtc?src=camera`, rejects redirects and checks the
-answer's ICE candidates before giving them to aiortc. The test harness provides
+answer's ICE candidates before giving them to aiortc. The default probe checks
+the Opus fallback. Use `--audio PCMU` or `--audio PCMA` to exercise a native
+G.711 source without an FFmpeg fallback. The test harness provides
 the port of its own synthetic server. See [security boundaries](../reference/security.md)
 for the archive limits, probe restrictions and protocol-hash review.
 The release checker accepts only this repository's `dist/tuya_camera.zip` and

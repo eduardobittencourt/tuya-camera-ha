@@ -34,10 +34,18 @@ ports, bounded reader queues, detected audio codecs (`PCMU`/`PCMA`/`L16`), and
 `sprop-parameter-sets` when H.264 parameters are available. `media/h264.py`
 conservatively lowers overstated H.264 Main Level 5.1 SPS headers to 3.1 for
 supported 720p layouts without re-encoding so strict WebRTC decoders accept the
-stream. Stalled readers are disconnected. `transcoder.py` runs HA's FFmpeg on
-demand for streaming and snapshots: H.264 is copied, H.265 becomes H.264 at 720p
-/ 15 fps, and audio is normalized to AAC for Home Assistant HLS compatibility.
-Snapshots are fresh JPEG frames.
+stream. Stalled readers are disconnected.
+
+For persistent LAN cameras with H.264 and known mono PCMU or PCMA at 8 kHz,
+`stream_source()` gives WebRTC providers and other direct consumers the private
+RTSP source. Other profiles and unknown codecs use the FFmpeg relay. The next
+request can use a newly detected codec without changing an active reader's SDP.
+
+Home Assistant's HLS and recording worker drops G.711 audio. The camera's
+`async_create_stream()` therefore always uses the AAC relay and shares one
+Stream per entity. The relay and direct RTSP readers share the camera session.
+`transcoder.py` runs HA's FFmpeg on demand, copying H.264 or converting H.265
+to H.264 at 720p / 15 fps. Snapshots are fresh JPEG frames.
 
 ## Dependencies and compatibility
 
