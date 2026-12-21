@@ -494,3 +494,30 @@ async def test_empty_query_reply_only_unblocks_legacy_battery_offer(version, bat
     assert not signaling.usable_report.is_set()
     assert not signaling.battery_received.is_set()
     assert not signaling.values and signaling.reports.empty()
+
+
+async def test_cancelled_stream_close_waiter_does_not_cancel_runtime_stop():
+    import asyncio
+    from unittest.mock import Mock
+
+    signaling = LanSignaling({"local": {"host": "127.0.0.1", "local_key": KEY.decode()}}, "uid")
+    writer = signaling.writer = Mock()
+    # StreamWriter.wait_closed reuses the protocol's future on every call.
+    waiter = asyncio.get_running_loop().create_future()
+    closing = asyncio.Event()
+
+    async def wait_closed():
+        closing.set()
+        await waiter
+
+    writer.wait_closed = wait_closed
+    release = asyncio.create_task(signaling.close())
+    await asyncio.wait_for(closing.wait(), 1)
+    release.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await release
+    assert waiter.cancelled()
+    await signaling.close()
+    assert signaling.writer is None
+    writer.transport.abort.assert_called_once()
+    assert signaling.signals.get_nowait() is None

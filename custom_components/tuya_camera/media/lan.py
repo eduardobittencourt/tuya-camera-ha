@@ -292,7 +292,11 @@ class LanSignaling:
             try:
                 async with asyncio.timeout(SIGNAL_CLOSE_TIMEOUT):
                     await writer.wait_closed()
-            except (OSError, TimeoutError):
+            except (OSError, TimeoutError, asyncio.CancelledError) as err:
+                # A previous reader can cancel StreamWriter's shared close waiter.
+                # Propagate cancellation of this task, but finish a later cleanup retry.
+                if isinstance(err, asyncio.CancelledError) and asyncio.current_task().cancelling():
+                    raise
                 if writer.transport is not None:
                     writer.transport.abort()
             self.writer = None
