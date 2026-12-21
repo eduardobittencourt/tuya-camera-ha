@@ -307,6 +307,92 @@ async def test_direct_playback_slots_require_valid_describe(socket_enabled):
     session.close.assert_awaited_once()
 
 
+async def rtsp_request(reader, writer, method, url, header=""):
+    writer.write(f"{method} {url} RTSP/1.0\r\nCSeq: 1\r\n{header}\r\n".encode())
+    await writer.drain()
+    response = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+    assert response.startswith(b"RTSP/1.0 200 ")
+    if method == "DESCRIBE":
+        length = int(response.split(b"Content-Length: ")[1].split(b"\r")[0])
+        await asyncio.wait_for(reader.readexactly(length), 2)
+
+
+async def start_rtsp_playback(reader, writer, url):
+    await rtsp_request(reader, writer, "SETUP", url + "/video",
+                       "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n")
+    await rtsp_request(reader, writer, "PLAY", url)
+
+
+async def test_direct_play_deadline_only_expires_idle_viewer(socket_enabled, monkeypatch):
+    from custom_components.tuya_camera.media import rtsp
+
+    monkeypatch.setattr(rtsp, "DIRECT_PLAY_TIMEOUT", .3)
+    runtime = direct_runtime()
+    await runtime.start()
+    session = AsyncMock(hevc=False, audio_codec="PCMU/8000/1", failed=asyncio.Event())
+    source = runtime.media["a"]
+    source.factory = AsyncMock(return_value=session)
+    writers = []
+    try:
+        url = await runtime.direct_url("a")
+        server = runtime.direct_servers["a"]
+        active, viewer = await asyncio.open_connection("127.0.0.1", server.port)
+        writers.append(viewer)
+        await rtsp_request(active, viewer, "DESCRIBE", url)
+        await start_rtsp_playback(active, viewer, url)
+        idle, stalled = await asyncio.open_connection("127.0.0.1", server.port)
+        writers.append(stalled)
+        await rtsp_request(idle, stalled, "DESCRIBE", url)
+        await rtsp_request(idle, stalled, "GET_PARAMETER", url)
+        assert await asyncio.wait_for(idle.read(), 2) == b""
+        await rtsp_request(active, viewer, "GET_PARAMETER", url)
+        assert len(source.consumers) == 1
+        session.close.assert_not_awaited()
+    finally:
+        for writer in writers:
+            writer.close()
+        await runtime.stop()
+    session.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("playing", [False, True])
+async def test_failed_direct_session_releases_camera_for_internal_reader(socket_enabled, playing):
+    runtime = direct_runtime()
+    await runtime.start()
+    first, replacement = [
+        AsyncMock(hevc=False, audio_codec="PCMU/8000/1", failed=asyncio.Event()) for _ in range(2)
+    ]
+    source = runtime.media["a"]
+    source.factory = AsyncMock(side_effect=[first, replacement])
+    writers = []
+    try:
+        url = await runtime.direct_url("a")
+        direct = runtime.direct_servers["a"]
+        reader, writer = await asyncio.open_connection("127.0.0.1", direct.port)
+        writers.append(writer)
+        await rtsp_request(reader, writer, "DESCRIBE", url)
+        if playing:
+            await start_rtsp_playback(reader, writer, url)
+        await rtsp_request(reader, writer, "GET_PARAMETER", url)
+        first.failed.set()
+        # No TEARDOWN, client disconnect or additional request to trigger cleanup.
+        await asyncio.wait_for(asyncio.shield(source.monitor), 1)
+        assert await asyncio.wait_for(reader.read(), 1) == b""
+        await asyncio.wait_for(asyncio.gather(*direct.tasks), 1)
+        assert not source.consumers
+        assert not direct.clients
+        first.close.assert_awaited_once()
+        internal, relay = await asyncio.open_connection("127.0.0.1", runtime.server.port)
+        writers.append(relay)
+        await rtsp_request(internal, relay, "DESCRIBE", runtime.source_url("a"))
+        assert source.session is replacement
+    finally:
+        for writer in writers:
+            writer.close()
+        await runtime.stop()
+    replacement.close.assert_awaited_once()
+
+
 async def test_direct_handshake_is_bounded_across_options(socket_enabled, monkeypatch):
     from custom_components.tuya_camera.media import rtsp
 

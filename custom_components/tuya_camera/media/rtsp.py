@@ -18,6 +18,7 @@ MAX_RTSP_CLIENTS = 32
 MAX_DIRECT_CLIENTS = 4
 MAX_PENDING_DIRECT = 8
 DIRECT_HANDSHAKE_TIMEOUT = 5
+DIRECT_PLAY_TIMEOUT = 10
 PCMU_MONO_8K = "PCMU/8000/1"
 PCMA_MONO_8K = "PCMA/8000/1"
 L16_MONO_8K = "L16/8000/1"
@@ -305,6 +306,8 @@ class RtspConnection:
         self.source = self.queue = self.sender = None
         self.channels = {}
         self.snapshot = False
+        self._play_timer: asyncio.TimerHandle | None = None
+        self._session_monitor: asyncio.Task | None = None
         self.admit: Callable[[], bool] | None = None
         self.release_slot: Callable[[], None] | None = None
         self.session = secrets.token_hex(12)
@@ -350,6 +353,26 @@ class RtspConnection:
                 await self.reader.readexactly(length)
             return method, url, headers
 
+    def _session_ended(self, _monitor):
+        # Before PLAY there is no sender to consume the failure sentinel.
+        self.writer.transport.abort()
+
+    def _watch_direct_session(self):
+        self._session_monitor = self.source.monitor
+        if self._session_monitor is None or self._session_monitor.done():
+            raise ConnectionError("Camera session ended during negotiation")
+        self._session_monitor.add_done_callback(self._session_ended)
+        # Start after camera acquisition. Keepalives must not extend this deadline.
+        self._play_timer = asyncio.get_running_loop().call_later(
+            DIRECT_PLAY_TIMEOUT, self.writer.transport.abort,
+        )
+
+    def _unwatch_direct_session(self):
+        if self._play_timer:
+            self._play_timer.cancel()
+        if self._session_monitor:
+            self._session_monitor.remove_done_callback(self._session_ended)
+
     async def describe(self, seq, url, base_path):
         if self.source is not None or base_path not in self.sources:
             await self.response(seq, 404)
@@ -372,6 +395,8 @@ class RtspConnection:
             # Cancellation can arrive just after acquire returns its lease.
             if not acquisition.cancelled() and acquisition.exception() is None:
                 self.queue = acquisition.result()
+        if self.direct:
+            self._watch_direct_session()
         await self.response(seq, headers={"Content-Type": "application/sdp", "Content-Base": url.rstrip("/") + "/"},
                             body=self.source.sdp(url.rstrip("/"), queue=self.queue))
         return True
@@ -402,6 +427,8 @@ class RtspConnection:
             return await self.setup(seq, path, headers)
         elif method == "PLAY" and self.source and self.channels and self.sender is None:
             await self.response(seq, headers={"Range": "npt=0.000-"})
+            if self._play_timer:
+                self._play_timer.cancel()
             self.sender = asyncio.create_task(self.send_packets())
         elif method == "GET_PARAMETER":
             await self.response(seq)
@@ -423,6 +450,7 @@ class RtspConnection:
             # Malformed, disconnected or stalled consumers end their own lease.
             return
         finally:
+            self._unwatch_direct_session()
             self.writer.close()
             if self.sender:
                 self.sender.cancel()

@@ -41,6 +41,9 @@ For persistent LAN cameras with H.264 and known mono PCMU or PCMA at 8 kHz,
 RTSP source. The first eligible request opens a separate loopback listener for
 that camera. Up to eight pending connections have five seconds each to send
 a DESCRIBE with the correct path before claiming one of four viewing slots.
+Once the camera is ready, a direct reader has ten seconds to start playback.
+A failed camera session closes direct connections even before PLAY, so an
+idle reader cannot block recovery for snapshots or recordings.
 If binding fails or either limit is reached, new source lookups return the
 relay URL. Snapshots, recordings and HLS use an independent internal listener.
 
