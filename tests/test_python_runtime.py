@@ -78,6 +78,7 @@ async def test_failed_cloud_wake_closes_broker_and_lan_session():
     session.start.assert_not_awaited()
     assert session.close.await_count >= 1
     assert runtime.camera_status["camera"]["cloud_wakes"] == 1
+    assert runtime.camera_status["camera"]["activity"] == {"media_starts": 1}
 
 
 async def test_local_media_operations_share_active_session_and_return_copies():
@@ -731,6 +732,7 @@ async def test_standby_command_after_cloud_wake_without_lan_video(silent):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
     factory.assert_not_awaited()
+    assert runtime.camera_status["cam"]["activity"] == {"control_cloud_wakes": 1}
     asleep.close.assert_awaited_once()
     awake.close.assert_awaited_once()
     wake.close.assert_awaited_once()
@@ -782,3 +784,177 @@ async def test_persistent_playback_retries_lan_after_cloud_wake():
     wake.close.assert_awaited_once()
     session.start.assert_awaited_once()
     assert runtime.ensure_signaling.await_count == 2
+
+
+async def test_camera_distinguishes_poll_recovery_from_image_requests():
+    from custom_components.tuya_camera.camera import TuyaCamera
+
+    media = MediaRuntime(AsyncMock(), entry_data(LOGIN), Mock(), Mock())
+    media.ready = True
+    relay = Mock(active_processes=0, snapshot=AsyncMock(return_value=b"jpeg"))
+    entry = Mock()
+    entry.runtime_data.media = media
+    entry.runtime_data.relays = {"cam": relay}
+    camera = TuyaCamera(entry, {"camera_id": "cam", "camera_name": "Camera"})
+    await camera.async_update()
+    relay.snapshot.assert_not_awaited()
+    assert await camera.async_camera_image() == b"jpeg"
+    previous = camera.extra_state_attributes
+    media.state("cam", "error")
+    await camera.async_update()
+    media.state("cam", "standby")
+    assert previous["media_activity"] == {"image_requests": 1}
+    assert camera.extra_state_attributes["media_activity"] == {"image_requests": 1, "recovery_snapshots": 1}
+    assert relay.snapshot.await_count == 2
+
+
+@pytest.mark.parametrize("version", ["3.3", "3.4"])
+async def test_battery_startup_requests_only_missing_read_only_scalars(version):
+    from custom_components.tuya_camera.media.lan import LanSignaling
+
+    schema = [
+        {"id": 145, "code": "wireless_electricity", "mode": "ro", "property": {"type": "value"}},
+        {"id": 2, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}},
+        {"id": 3, "code": "movement_detect_pic", "mode": "ro", "property": {"type": "raw"}},
+        {"id": 4, "code": "ptz_stop", "mode": "wo", "property": {"type": "bool"}},
+        {"id": 5, "code": "wireless_powermode", "mode": "ro", "property": {"type": "enum"}},
+    ]
+    signaling = LanSignaling({"local": {"host": "127.0.0.1", "local_key": KEY.decode(),
+                                       "schema": schema, "version": version}}, "user")
+    signaling.send = AsyncMock()
+    signaling.values["5"] = "0"
+    # Even when missing, the writable indicator must not be queried.
+    await signaling.request_missing_telemetry()
+    signaling.values["145"] = 0
+    await signaling.request_missing_telemetry()
+    if version == "3.3":
+        signaling.send.assert_not_awaited()
+    else:
+        signaling.send.assert_awaited_once_with(18, {"dpId": [145]})
+
+
+async def test_battery_idle_error_waits_for_explicit_retry():
+    from custom_components.tuya_camera.camera import TuyaCamera
+
+    media = MediaRuntime(AsyncMock(), entry_data(LOGIN), Mock(), Mock())
+    media.ready = True
+    relay = Mock(active_processes=0, snapshot=AsyncMock(return_value=b"jpeg"), url="retry")
+    entry = Mock()
+    entry.runtime_data.media = media
+    entry.runtime_data.relays = {"cam": relay}
+    camera = TuyaCamera(entry, {"camera_id": "cam", "camera_name": "Camera",
+                                "local": {"schema": [{"code": "wireless_electricity"}]}})
+    media.state("cam", "error")
+    for _ in range(3):
+        await camera.async_update()
+    relay.snapshot.assert_not_awaited()
+    assert camera.available
+    assert await camera.stream_source() == "retry"
+    assert await camera.async_camera_image() == b"jpeg"
+    relay.snapshot.assert_awaited_once()
+    assert camera.extra_state_attributes["media_activity"] == {"image_requests": 1}
+    media.auth_required = True
+    assert not camera.available
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "reuse", "cancel"])
+async def test_snapshot_wait_releases_lease_without_blocking_viewers(outcome, monkeypatch):
+    from custom_components.tuya_camera.media import runtime as runtime_module
+
+    media = MediaRuntime(AsyncMock(), entry_data(LOGIN), Mock(), Mock())
+    session = LanSession({"local": {"host": "127.0.0.1", "local_key": KEY.decode()}}, "test", Mock())
+    factory = AsyncMock(return_value=session)
+    source = MediaSource(factory, Mock())
+    waiting = asyncio.Event()
+
+    async def finish(current):
+        waiting.set()
+        await media._finish_snapshot(current)
+
+    source.finish_snapshot = finish
+    connection = RtspConnection({}, Mock(), Mock())
+    connection.source = source
+    connection.queue = await source.acquire()
+    connection.snapshot = source.video_seen = True
+    connection.sender = asyncio.create_task(asyncio.sleep(10))
+    connection.read_request = AsyncMock(side_effect=ConnectionError)
+    if outcome == "timeout":
+        monkeypatch.setattr(runtime_module, "SNAPSHOT_TELEMETRY_TIMEOUT", .05)
+    task = asyncio.create_task(connection.run())
+    try:
+        await asyncio.wait_for(waiting.wait(), 1)
+        connection.writer.close.assert_called_once()
+        if outcome == "reuse":
+            viewer = await asyncio.wait_for(source.acquire(), 1)
+            factory.assert_awaited_once()
+            session.signaling.battery_received.set()
+            await asyncio.wait_for(task, 1)
+            assert source.consumers == {viewer}
+            assert not session.failed.is_set()
+            await source.release(viewer)
+        elif outcome == "cancel":
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await asyncio.wait_for(task, 1)
+        assert not source.consumers
+        assert source.session is None
+        assert session.failed.is_set()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await source.stop()
+
+
+async def test_snapshot_grace_releases_rtsp_capacity_but_remains_tracked(monkeypatch, socket_enabled):
+    from custom_components.tuya_camera.media import rtsp
+
+    monkeypatch.setattr(rtsp, "MAX_RTSP_CLIENTS", 1)
+    session = AsyncMock()
+    session.failed = asyncio.Event()
+    session.hevc, session.audio_codec = False, "L16/8000/1"
+    source = MediaSource(AsyncMock(return_value=session), Mock())
+    waiting = asyncio.Event()
+
+    async def finish(_session):
+        waiting.set()
+        await asyncio.Future()
+
+    source.finish_snapshot = finish
+    server = RtspServer({"/camera": source})
+    await server.start()
+    writers = []
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        writers.append(writer)
+        base = f"rtsp://127.0.0.1:{server.port}/camera"
+        for seq, (method, suffix, header) in enumerate([
+            ("DESCRIBE", "", "User-Agent: TuyaCameraSnapshot"),
+            ("SETUP", "/video", "Transport: RTP/AVP/TCP;unicast;interleaved=0-1"),
+            ("PLAY", "", "Range: npt=0.000-"),
+        ], 1):
+            writer.write(f"{method} {base}{suffix} RTSP/1.0\r\nCSeq: {seq}\r\n{header}\r\n\r\n".encode())
+            await writer.drain()
+            response = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+            assert b"200 OK" in response
+            if method == "DESCRIBE":
+                length = int(response.split(b"Content-Length: ")[1].split(b"\r")[0])
+                await reader.readexactly(length)
+        source.video_seen = True
+        writer.close()
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert len(server.tasks) == 1
+        assert not server.clients
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        writers.append(writer)
+        writer.write(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+        await writer.drain()
+        assert b"200 OK" in await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+    finally:
+        for writer in writers:
+            writer.close()
+        await server.stop()
+    assert not server.tasks
+    assert not server.clients
+    session.close.assert_awaited_once()

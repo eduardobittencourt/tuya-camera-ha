@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from .h264 import normalize_sps
 
+MAX_RTSP_CLIENTS = 32
 REQUEST_TIMEOUT = 65
 WRITE_TIMEOUT = 5
 
@@ -43,6 +44,7 @@ class MediaSource:
         self.sequence = {"video": 0, "audio": 0}
         self.parameters: dict[int, bytes] = {}
         self.monitor: asyncio.Task | None = None
+        self.finish_snapshot: Callable | None = None
         self.hevc = False
         self.audio_codec = "L16/8000/1"
         self.video_seen = False
@@ -175,6 +177,7 @@ class RtspServer:
         self.sources = sources
         self.server: asyncio.Server | None = None
         self.tasks: set[asyncio.Task] = set()
+        self.clients: set[asyncio.Task] = set()
 
     @property
     def port(self):
@@ -199,9 +202,13 @@ class RtspServer:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         try:
-            if len(self.tasks) <= 32:
-                await RtspConnection(self.sources, reader, writer).run()
+            if len(self.clients) < MAX_RTSP_CLIENTS:
+                self.clients.add(task)
+                connection = RtspConnection(self.sources, reader, writer)
+                connection.release_slot = lambda: self.clients.discard(task)
+                await connection.run()
         finally:
+            self.clients.discard(task)
             writer.close()
             with suppress(OSError, TimeoutError):
                 await asyncio.wait_for(writer.wait_closed(), WRITE_TIMEOUT)
@@ -215,6 +222,8 @@ class RtspConnection:
         self.sources, self.reader, self.writer = sources, reader, writer
         self.source = self.queue = self.sender = None
         self.channels = {}
+        self.snapshot = False
+        self.release_slot: Callable[[], None] | None = None
         self.session = secrets.token_hex(12)
         self.lock = asyncio.Lock()
 
@@ -301,6 +310,7 @@ class RtspConnection:
         if method == "OPTIONS":
             await self.response(seq, headers={"Public": "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER"})
         elif method == "DESCRIBE":
+            self.snapshot = headers.get("user-agent") == "TuyaCameraSnapshot"
             return await self.describe(seq, url, base_path)
         elif method == "SETUP" and self.source and self.sources.get(base_path) is self.source:
             return await self.setup(seq, path, headers)
@@ -332,4 +342,15 @@ class RtspConnection:
                 self.sender.cancel()
                 await asyncio.gather(self.sender, return_exceptions=True)
             if self.source and self.queue is not None:
-                await self.source.release(self.queue)
+                # The FFmpeg socket is already closed. Keep the last lease without
+                # holding the source lock so another viewer can reuse this session.
+                try:
+                    if (self.snapshot and self.sender and self.source.finish_snapshot
+                            and self.source.video_seen and self.source.consumers == {self.queue}
+                            and not asyncio.current_task().cancelling()):
+                        # Still tracked for shutdown, but no longer an RTSP client.
+                        if self.release_slot:
+                            self.release_slot()
+                        await self.source.finish_snapshot(self.source.session)
+                finally:
+                    await self.source.release(self.queue)

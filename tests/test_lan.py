@@ -509,3 +509,20 @@ async def test_battery_command_reacquires_socket_during_activity_grace(hass):
         local._device.set_value.assert_awaited_once()
     finally:
         await local.stop()
+
+
+async def test_short_snapshot_keeps_unreported_values_and_ignores_events(hass):
+    local = LocalCamera(hass, "entry", BATTERY_CAMERA)
+    local.values["wireless_electricity"] = 94
+    local.observed_at["wireless_electricity"] = "previous"
+    local.media_telemetry({"240": True, "145": 101, "115": "cached", "999": 12})
+    assert local.values == {"wireless_electricity": 94, "ipc_pir_switch": True}
+    assert local.observed_at["wireless_electricity"] == "previous"
+    assert not local.motion
+    assert not local._event_fingerprints
+    assert not local._window_open()
+    local.media_telemetry({"145": 94})
+    assert local.observed_at["wireless_electricity"] != "previous"
+    await local.stop()
+    local.media_telemetry({"145": 72})
+    assert local.values["wireless_electricity"] == 94

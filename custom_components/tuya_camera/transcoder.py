@@ -16,7 +16,8 @@ class FfmpegRelay:
     """Expose H.264/AAC MPEG-TS over loopback for native HA streaming."""
 
     def __init__(self, binary: str, source: Callable[[], str], hevc: Callable[[], bool],
-                 activity: Callable[[bool], None] | None = None) -> None:
+                 activity: Callable[[bool], None] | None = None, *, fast_snapshot: bool = False) -> None:
+        self.fast_snapshot = fast_snapshot
         self.binary = binary
         self.source = source
         self.hevc = hevc
@@ -82,13 +83,13 @@ class FfmpegRelay:
 
     async def _snapshot(self) -> bytes | None:
         async with self._snapshot_lock:
-            # Leave time for Tuya signaling within HA's ten-second image deadline;
-            # the default five-second FFmpeg input probe can consume that budget.
+            # Limit probing and frame buffering when wake-up consumes most of HA's deadline.
+            probe = (("-analyzeduration", "1", "-probesize", "32", "-threads", "1")
+                     if self.fast_snapshot else ("-analyzeduration", "1000000", "-probesize", "512000"))
             process = await asyncio.create_subprocess_exec(
                 self.binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-rtsp_transport", "tcp",
                 "-timeout", "35000000", "-allowed_media_types", "video", "-fpsprobesize", "0",
-                "-analyzeduration", "1000000", "-probesize", "512000",
-                "-i", self.source(), "-frames:v", "1", "-f", "image2pipe",
+                *probe, "-user_agent", "TuyaCameraSnapshot", "-i", self.source(), "-frames:v", "1", "-f", "image2pipe",
                 "-c:v", "mjpeg", OUTPUT_PIPE, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
             )

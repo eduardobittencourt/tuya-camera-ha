@@ -23,7 +23,7 @@ from .media.cloud import MediaAuthenticationError, MediaError
 from .media.runtime import MediaRuntime
 from .transcoder import FfmpegRelay
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.CAMERA, Platform.SWITCH, Platform.SELECT, Platform.NUMBER,
              Platform.SENSOR, Platform.BINARY_SENSOR, Platform.BUTTON]
@@ -104,6 +104,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             local = LocalCamera(hass, entry.entry_id, camera, entry.data.get("uid", ""))
             if media.sources.get(camera["camera_id"], {}).get("transport") == "lan":
                 local.media_client = media
+                if local.on_demand:
+                    media.telemetry_handlers[camera["camera_id"]] = local.media_telemetry
             runtime.local_cameras[camera["camera_id"]] = local
         for camera in entry.data[CONF_CAMERAS]:
             camera_id = camera["camera_id"]
@@ -111,6 +113,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 ffmpeg, lambda cid=camera_id: media.source_url(cid),
                 lambda cid=camera_id: bool(media.sources[cid].get("hevc", False)),
                 runtime.local_cameras[camera_id].media_activity,
+                fast_snapshot=(runtime.local_cameras[camera_id].on_demand
+                               and runtime.local_cameras[camera_id].media_client is not None
+                               and camera["local"].get("version") == "3.3"),
             )
             await relay.start()
             runtime.relays[camera_id] = relay

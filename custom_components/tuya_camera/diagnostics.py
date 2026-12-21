@@ -29,6 +29,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: ConfigE
                            for local in runtime.local_cameras.values()],
         "cameras": [
             {"media_transport": runtime.media.sources.get(camera_id, {}).get("transport", "cloud"),
+             "media_activity": dict(runtime.media.camera_status.get(camera_id, {}).get("activity", {})),
              "cloud_wakes": runtime.media.camera_status.get(camera_id, {}).get("cloud_wakes", 0),
              "connection_status": runtime.media.camera_status.get(camera_id, {}).get("state", "standby"),
              "active_media_processes": relay.active_processes}

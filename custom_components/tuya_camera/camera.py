@@ -32,6 +32,8 @@ class TuyaCamera(Camera):
         self._entry = entry
         self._runtime: RuntimeData = entry.runtime_data
         self._camera_id = camera["camera_id"]
+        self._battery = any(dp.get("code") == "wireless_electricity"
+                            for dp in camera.get("local", {}).get("schema", []))
         self._attr_unique_id = f"{self._camera_id}_camera"
         self._attr_device_info = {
             "identifiers": {(DOMAIN, self._camera_id)}, "name": camera["camera_name"],
@@ -43,6 +45,9 @@ class TuyaCamera(Camera):
         return self._runtime.media.ready and not self._runtime.media.auth_required and not self._needs_probe()
 
     def _needs_probe(self) -> bool:
+        # Keep explicit retries available without waking a sleeping camera on every HA poll.
+        if self._battery and not self._runtime.relays[self._camera_id].active_processes:
+            return False
         status = self._runtime.media.camera_status.get(self._camera_id, {})
         if status.get("state") == "error":
             return True
@@ -51,7 +56,8 @@ class TuyaCamera(Camera):
                     and time.time() - last_video > 45)
 
     async def async_update(self) -> None:
-        if self._runtime.media.ready and self._needs_probe():
+        if not self._battery and self._runtime.media.ready and self._needs_probe():
+            self._runtime.media.count_activity(self._camera_id, "recovery_snapshots")
             with suppress(OSError):
                 await self._runtime.relays[self._camera_id].snapshot()
 
@@ -61,6 +67,7 @@ class TuyaCamera(Camera):
         last_video = status.get("last_video")
         return {
             "media_transport": self._runtime.media.sources.get(self._camera_id, {}).get("transport", "cloud"),
+            "media_activity": dict(status.get("activity", {})),
             "cloud_wakes": status.get("cloud_wakes", 0),
             "connection_status": status.get("state", "standby") if self.available else "disconnected",
             "last_video_received": datetime.fromtimestamp(last_video, UTC).isoformat() if last_video else None,
@@ -84,6 +91,7 @@ class TuyaCamera(Camera):
     async def async_camera_image(self, width=None, height=None) -> bytes | None:
         if not self.available:
             return None
+        self._runtime.media.count_activity(self._camera_id, "image_requests")
         try:
             return await self._runtime.relays[self._camera_id].snapshot()
         except OSError:
