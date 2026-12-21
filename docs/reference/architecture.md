@@ -45,7 +45,11 @@ Once the camera is ready, a direct reader has ten seconds to start playback.
 A failed camera session closes direct connections even before PLAY, so an
 idle reader cannot block recovery for snapshots or recordings.
 If binding fails or either limit is reached, new source lookups return the
-relay URL. Snapshots, recordings and HLS use an independent internal listener.
+relay URL. A URL does not reserve a slot. Within the handshake deadline, a
+valid DESCRIBE can wait up to one second for a viewer to leave before the
+server responds with 503. Disconnecting during LAN startup restores the
+previous camera state. Snapshots, recordings and HLS use an independent
+internal listener.
 
 Other profiles and unknown codecs use the FFmpeg relay. If a camera switches
 to L16 after a direct URL was issued, new source lookups select the relay.

@@ -8,7 +8,7 @@ import secrets
 import struct
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from urllib.parse import urlsplit
 
@@ -18,6 +18,7 @@ MAX_RTSP_CLIENTS = 32
 MAX_DIRECT_CLIENTS = 4
 MAX_PENDING_DIRECT = 8
 DIRECT_HANDSHAKE_TIMEOUT = 5
+DIRECT_SLOT_TIMEOUT = 1
 DIRECT_PLAY_TIMEOUT = 10
 PCMU_MONO_8K = "PCMU/8000/1"
 PCMA_MONO_8K = "PCMA/8000/1"
@@ -220,6 +221,7 @@ class RtspServer:
     def __init__(self, sources: dict[str, MediaSource], *, direct: bool = False):
         self.direct = direct
         self.limit = MAX_DIRECT_CLIENTS if direct else MAX_RTSP_CLIENTS
+        self._direct_slots = asyncio.BoundedSemaphore(self.limit)
         self.sources = sources
         self.server: asyncio.Server | None = None
         self.tasks: set[asyncio.Task] = set()
@@ -228,7 +230,9 @@ class RtspServer:
 
     @property
     def available(self) -> bool:
-        return len(self.clients) < self.limit and len(self.pending) < MAX_PENDING_DIRECT
+        if self.direct:
+            return not self._direct_slots.locked() and len(self.pending) < MAX_PENDING_DIRECT
+        return len(self.clients) < self.limit
 
     @property
     def port(self):
@@ -262,8 +266,12 @@ class RtspServer:
         """Bound all requests before a valid DESCRIBE by one deadline."""
         self.pending.add(task)
         async with asyncio.timeout(DIRECT_HANDSHAKE_TIMEOUT) as deadline:
-            def admit() -> bool:
-                if len(self.clients) >= self.limit:
+            async def admit() -> bool:
+                # A cached URL can race another viewer for the last slot.
+                try:
+                    async with asyncio.timeout(DIRECT_SLOT_TIMEOUT):
+                        await self._direct_slots.acquire()
+                except TimeoutError:
                     return False
                 self.pending.remove(task)
                 self.clients.add(task)
@@ -271,7 +279,11 @@ class RtspServer:
                 return True
 
             connection.admit = admit
-            await connection.run()
+            try:
+                await connection.run()
+            finally:
+                if task in self.clients:
+                    self._direct_slots.release()
 
     async def _accept(self, reader, writer):
         task = asyncio.current_task()
@@ -308,7 +320,7 @@ class RtspConnection:
         self.snapshot = False
         self._play_timer: asyncio.TimerHandle | None = None
         self._session_monitor: asyncio.Task | None = None
-        self.admit: Callable[[], bool] | None = None
+        self.admit: Callable[[], Awaitable[bool]] | None = None
         self.release_slot: Callable[[], None] | None = None
         self.session = secrets.token_hex(12)
         self.lock = asyncio.Lock()
@@ -377,9 +389,11 @@ class RtspConnection:
         if self.source is not None or base_path not in self.sources:
             await self.response(seq, 404)
             return False
-        if self.admit and not self.admit():
+        if self.admit and not await self.admit():
             await self.response(seq, 503)
             return False
+        if self.reader.at_eof():
+            raise ConnectionError("RTSP consumer disconnected")
         self.source = self.sources[base_path]
         acquisition = asyncio.create_task(self.source.acquire(direct=self.direct))
         try:

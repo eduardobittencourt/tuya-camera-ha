@@ -198,6 +198,7 @@ class MediaRuntime:
         session = None
         signaling = None
         broker = wake = None
+        previous_state = self.camera_status.get(cid, {}).get("state", "standby")
         self.count_activity(cid, "media_starts")
         self._starting_media[cid] = self._starting_media.get(cid, 0) + 1
         try:
@@ -273,6 +274,10 @@ class MediaRuntime:
         except BaseException as err:
             if session:
                 await session.close()
+            if isinstance(err, asyncio.CancelledError) and cid in self.persistent_cameras:
+                # A viewer can leave before the shared LAN session has started.
+                self.state(cid, previous_state)
+                raise
             if signaling is not None and not isinstance(err, asyncio.CancelledError):
                 if self.command_signalings.get(cid) is signaling:
                     self.command_signalings.pop(cid)
