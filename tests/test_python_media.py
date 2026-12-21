@@ -343,7 +343,8 @@ async def test_synthetic_camera_shared_socket_and_snapshot_telemetry(
             local.observed_at["wireless_electricity"] = "old"
             runtime.telemetry_handlers["synthetic34"] = local.media_telemetry
             jpeg = await relay.snapshot()
-            assert jpeg and jpeg.startswith(b"\xff\xd8")
+            assert jpeg
+            assert jpeg.startswith(b"\xff\xd8")
             if version == "3.3":
                 # Only push after FFmpeg returned the JPEG. A synchronous wait would time out.
                 source = runtime.media["synthetic34"]

@@ -157,9 +157,11 @@ class LanSignaling:
         # Battery IPCs on 3.3 can drop the media offer after UPDATEDPS.
         if self.version != "3.4" or not any(dp.get("code") == "wireless_electricity" for dp in schema):
             return
+        # A later command may adopt this socket. A delayed refresh of a writable
+        # setting would be indistinguishable from its write confirmation.
         missing = [
             int(dp["id"]) for dp in schema
-            if "r" in dp.get("mode", "") and str(dp["id"]) not in self.values
+            if dp.get("mode") in ("ro", "r") and str(dp["id"]) not in self.values
             and dp.get("property", {}).get("type") in ("bool", "enum", "value")
             and dp.get("code") not in EVENT_CODES
         ]
@@ -292,7 +294,7 @@ class LanSignaling:
             try:
                 async with asyncio.timeout(SIGNAL_CLOSE_TIMEOUT):
                     await writer.wait_closed()
-            except (OSError, TimeoutError, asyncio.CancelledError) as err:
+            except (OSError, asyncio.CancelledError) as err:
                 # A previous reader can cancel StreamWriter's shared close waiter.
                 # Propagate cancellation of this task, but finish a later cleanup retry.
                 if isinstance(err, asyncio.CancelledError) and asyncio.current_task().cancelling():

@@ -518,7 +518,8 @@ async def test_short_snapshot_keeps_unreported_values_and_ignores_events(hass):
     local.media_telemetry({"240": True, "145": 101, "115": "cached", "999": 12})
     assert local.values == {"wireless_electricity": 94, "ipc_pir_switch": True}
     assert local.observed_at["wireless_electricity"] == "previous"
-    assert not local.motion and not local._event_fingerprints
+    assert not local.motion
+    assert not local._event_fingerprints
     assert not local._window_open()
     local.media_telemetry({"145": 94})
     assert local.observed_at["wireless_electricity"] != "previous"

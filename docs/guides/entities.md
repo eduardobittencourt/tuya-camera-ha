@@ -57,7 +57,7 @@ Concurrent commands share that wake operation and are serialized. A fresh
 matching camera report is required to confirm each setting.
 
 On a fresh 3.4 battery-camera LAN connection, the integration requests missing
-readable settings and sensor values once before starting video. On 3.3 it relies
+read-only sensor values once before starting video. On 3.3 it relies
 on startup reports because extra queries can disrupt video. After returning a
 snapshot on 3.3, the integration keeps the same connection open for up to three
 seconds if the battery reading is still missing. A viewer can reuse it during

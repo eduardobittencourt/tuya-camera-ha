@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 from .h264 import normalize_sps
 
+MAX_RTSP_CLIENTS = 32
 REQUEST_TIMEOUT = 65
 WRITE_TIMEOUT = 5
 
@@ -176,6 +177,7 @@ class RtspServer:
         self.sources = sources
         self.server: asyncio.Server | None = None
         self.tasks: set[asyncio.Task] = set()
+        self.clients: set[asyncio.Task] = set()
 
     @property
     def port(self):
@@ -200,9 +202,13 @@ class RtspServer:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         try:
-            if len(self.tasks) <= 32:
-                await RtspConnection(self.sources, reader, writer).run()
+            if len(self.clients) < MAX_RTSP_CLIENTS:
+                self.clients.add(task)
+                connection = RtspConnection(self.sources, reader, writer)
+                connection.release_slot = lambda: self.clients.discard(task)
+                await connection.run()
         finally:
+            self.clients.discard(task)
             writer.close()
             with suppress(OSError, TimeoutError):
                 await asyncio.wait_for(writer.wait_closed(), WRITE_TIMEOUT)
@@ -217,6 +223,7 @@ class RtspConnection:
         self.source = self.queue = self.sender = None
         self.channels = {}
         self.snapshot = False
+        self.release_slot: Callable[[], None] | None = None
         self.session = secrets.token_hex(12)
         self.lock = asyncio.Lock()
 
@@ -341,6 +348,9 @@ class RtspConnection:
                     if (self.snapshot and self.sender and self.source.finish_snapshot
                             and self.source.video_seen and self.source.consumers == {self.queue}
                             and not asyncio.current_task().cancelling()):
+                        # Still tracked for shutdown, but no longer an RTSP client.
+                        if self.release_slot:
+                            self.release_slot()
                         await self.source.finish_snapshot(self.source.session)
                 finally:
                     await self.source.release(self.queue)

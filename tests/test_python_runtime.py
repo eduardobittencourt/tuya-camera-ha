@@ -809,7 +809,7 @@ async def test_camera_distinguishes_poll_recovery_from_image_requests():
 
 
 @pytest.mark.parametrize("version", ["3.3", "3.4"])
-async def test_battery_startup_requests_only_missing_readable_scalars(version):
+async def test_battery_startup_requests_only_missing_read_only_scalars(version):
     from custom_components.tuya_camera.media.lan import LanSignaling
 
     schema = [
@@ -817,11 +817,13 @@ async def test_battery_startup_requests_only_missing_readable_scalars(version):
         {"id": 2, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}},
         {"id": 3, "code": "movement_detect_pic", "mode": "ro", "property": {"type": "raw"}},
         {"id": 4, "code": "ptz_stop", "mode": "wo", "property": {"type": "bool"}},
+        {"id": 5, "code": "wireless_powermode", "mode": "ro", "property": {"type": "enum"}},
     ]
     signaling = LanSignaling({"local": {"host": "127.0.0.1", "local_key": KEY.decode(),
                                        "schema": schema, "version": version}}, "user")
     signaling.send = AsyncMock()
-    signaling.values["2"] = False
+    signaling.values["5"] = "0"
+    # Even when missing, the writable indicator must not be queried.
     await signaling.request_missing_telemetry()
     signaling.values["145"] = 0
     await signaling.request_missing_telemetry()
@@ -896,9 +898,63 @@ async def test_snapshot_wait_releases_lease_without_blocking_viewers(outcome, mo
                 await task
         else:
             await asyncio.wait_for(task, 1)
-        assert not source.consumers and source.session is None
+        assert not source.consumers
+        assert source.session is None
         assert session.failed.is_set()
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         await source.stop()
+
+
+async def test_snapshot_grace_releases_rtsp_capacity_but_remains_tracked(monkeypatch, socket_enabled):
+    from custom_components.tuya_camera.media import rtsp
+
+    monkeypatch.setattr(rtsp, "MAX_RTSP_CLIENTS", 1)
+    session = AsyncMock()
+    session.failed = asyncio.Event()
+    session.hevc, session.audio_codec = False, "L16/8000/1"
+    source = MediaSource(AsyncMock(return_value=session), Mock())
+    waiting = asyncio.Event()
+
+    async def finish(_session):
+        waiting.set()
+        await asyncio.Future()
+
+    source.finish_snapshot = finish
+    server = RtspServer({"/camera": source})
+    await server.start()
+    writers = []
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        writers.append(writer)
+        base = f"rtsp://127.0.0.1:{server.port}/camera"
+        for seq, (method, suffix, header) in enumerate([
+            ("DESCRIBE", "", "User-Agent: TuyaCameraSnapshot"),
+            ("SETUP", "/video", "Transport: RTP/AVP/TCP;unicast;interleaved=0-1"),
+            ("PLAY", "", "Range: npt=0.000-"),
+        ], 1):
+            writer.write(f"{method} {base}{suffix} RTSP/1.0\r\nCSeq: {seq}\r\n{header}\r\n\r\n".encode())
+            await writer.drain()
+            response = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+            assert b"200 OK" in response
+            if method == "DESCRIBE":
+                length = int(response.split(b"Content-Length: ")[1].split(b"\r")[0])
+                await reader.readexactly(length)
+        source.video_seen = True
+        writer.close()
+        await asyncio.wait_for(waiting.wait(), 2)
+        assert len(server.tasks) == 1
+        assert not server.clients
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        writers.append(writer)
+        writer.write(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+        await writer.drain()
+        assert b"200 OK" in await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+    finally:
+        for writer in writers:
+            writer.close()
+        await server.stop()
+    assert not server.tasks
+    assert not server.clients
+    session.close.assert_awaited_once()

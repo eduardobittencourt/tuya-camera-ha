@@ -493,7 +493,8 @@ async def test_empty_query_reply_only_unblocks_legacy_battery_offer(version, bat
     assert signaling.initial_report.is_set() is ready
     assert not signaling.usable_report.is_set()
     assert not signaling.battery_received.is_set()
-    assert not signaling.values and signaling.reports.empty()
+    assert not signaling.values
+    assert signaling.reports.empty()
 
 
 async def test_cancelled_stream_close_waiter_does_not_cancel_runtime_stop():
