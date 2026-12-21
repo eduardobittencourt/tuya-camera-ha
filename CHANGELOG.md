@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.5.0 — Local video, baby monitors and battery cameras
+
+- Add LAN video and controls for compatible Tuya 3.4 cameras. Always-on
+  models share a signaling connection across controls, snapshots and live
+  viewing. Improve audio codec detection, H.264 compatibility and recovery
+  after interrupted media sessions.
+- Add directional PTZ and stop buttons, temperature and humidity readings,
+  cry events, alarm settings and lullaby controls where supported. Available
+  entities depend on the camera and its reported capabilities.
+- Reduce snapshot startup time on 3.3 battery cameras. After delivering an
+  image, the integration can keep the same connection open for up to three
+  seconds to receive battery telemetry. Check `last_observed` for freshness.
+- Correct battery percentage scaling on affected cameras. Skip automatic
+  recovery snapshots on battery models and expose activity counters to help
+  diagnose unexpected wake-ups. Dashboard previews can still wake a camera.
+- Improve LAN command handling, session cleanup and English and Brazilian
+  Portuguese entity labels. Update TinyTuya to 1.22.0.
+
+Existing 0.4.0 installations can update in place. Sleeping cameras may still
+require Tuya cloud signaling, and slow wake-ups can exceed Home Assistant's
+image timeout.
+
 ## 0.4.0 — Stable Python integration
 
 - Promote the validated Python runtime and Tuya Camera name/domain to the stable
