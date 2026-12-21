@@ -12,6 +12,7 @@ import av
 import pytest
 from aioice import stun
 
+from custom_components.tuya_camera.lan import LocalCamera
 from custom_components.tuya_camera.media import lan
 from custom_components.tuya_camera.media.crypto import (
     authenticate,
@@ -42,6 +43,7 @@ class SyntheticCamera(asyncio.DatagramProtocol):
         self.task = None
         self.values = {"1": True}
         self.tcp_connections = 0
+        self.telemetry_requests = []
 
     def connection_made(self, transport):
         self.transport = transport
@@ -98,11 +100,16 @@ class SyntheticCamera(asyncio.DatagramProtocol):
                     version=self.version,
                 )
                 if cmd in (10, 16):
+                    if getattr(self, "empty_ack", False):
+                        writer.write(pack_signal(session_key, 0, 10, {}, version=self.version))
                     if getattr(self, "split_status", False):
                         writer.write(pack_signal(session_key, 0, 8, {"dps": {"142": 23}}, version=self.version))
                         await writer.drain()
                         await asyncio.sleep(.02)
                     writer.write(pack_signal(session_key, 1, 8, {"dps": self.values}, version=self.version))
+                elif cmd == 18:
+                    self.telemetry_requests.append(body["dpId"])
+                    writer.write(pack_signal(session_key, 3, 8, {"dps": {"145": 73}}, version=self.version))
                 elif cmd == 7:
                     assert body["uid"] == "account-user"
                     self.values.update(body["dps"])
@@ -283,8 +290,12 @@ async def test_synthetic_lan_camera_through_python_rtsp_and_ffmpeg(
     assert source.session is None
 
 
-@pytest.mark.parametrize("battery", [False, True])
-async def test_synthetic_lan_34_camera_reuses_tcp_and_pcmu_audio(monkeypatch, socket_enabled, battery):
+@pytest.mark.parametrize("battery, cold, version", [
+    (False, False, "3.4"), (True, False, "3.4"), (True, True, "3.4"), (True, True, "3.3"),
+])
+async def test_synthetic_camera_shared_socket_and_snapshot_telemetry(
+    monkeypatch, socket_enabled, battery, cold, version, hass,
+):
     ffmpeg = os.environ.get("TEST_FFMPEG_BINARY")
     if not ffmpeg:
         pytest.skip("Set TEST_FFMPEG_BINARY for actual media validation")
@@ -296,7 +307,7 @@ async def test_synthetic_lan_34_camera_reuses_tcp_and_pcmu_audio(monkeypatch, so
     raw, _ = await process.communicate()
     assert process.returncode == 0
     nals = [part for part in re.split(b"\x00\x00\x00?\x01", raw) if part]
-    camera = SyntheticCamera(nals, version="3.4", audio_rtp_pt=0)
+    camera = SyntheticCamera(nals, version=version, audio_rtp_pt=0)
     transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: camera, local_addr=("127.0.0.1", 0))
     signaling_server = await asyncio.start_server(camera.signaling, "127.0.0.1", 0)
     monkeypatch.setattr(lan, "SIGNAL_PORT", signaling_server.sockets[0].getsockname()[1])
@@ -307,7 +318,7 @@ async def test_synthetic_lan_34_camera_reuses_tcp_and_pcmu_audio(monkeypatch, so
             "camera_id": "synthetic34",
             "camera_name": "Synthetic 3.4",
             "local": {
-                "host": "127.0.0.1", "version": "3.4", "local_key": KEY.decode(),
+                "host": "127.0.0.1", "version": version, "local_key": KEY.decode(),
                 "media_password": "synthetic-password",
                 "schema": [{"id": 1, "code": "basic_indicator", "mode": "rw", "property": {"type": "bool"}}],
             },
@@ -315,13 +326,40 @@ async def test_synthetic_lan_34_camera_reuses_tcp_and_pcmu_audio(monkeypatch, so
     }
     lease = None
     if battery:
-        data["cameras"][0]["local"]["schema"].append({"id": 145, "code": "wireless_electricity"})
+        data["cameras"][0]["local"]["schema"].append({
+            "id": 145, "code": "wireless_electricity", "mode": "ro",
+            "property": {"type": "value", "min": 0, "max": 100},
+        })
     runtime = MediaRuntime(None, data, lambda: None, lambda: None)
     runtime.account.call = lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("offline LAN must not call cloud"))
     await runtime.start()
-    relay = FfmpegRelay(ffmpeg, lambda: runtime.source_url("synthetic34"), lambda: False)
+    camera.empty_ack = battery and version == "3.3"
+    relay = FfmpegRelay(ffmpeg, lambda: runtime.source_url("synthetic34"), lambda: False,
+                        fast_snapshot=camera.empty_ack)
     await relay.start()
     try:
+        if cold:
+            local = LocalCamera(hass, "entry", data["cameras"][0])
+            local.observed_at["wireless_electricity"] = "old"
+            runtime.telemetry_handlers["synthetic34"] = local.media_telemetry
+            jpeg = await relay.snapshot()
+            assert jpeg and jpeg.startswith(b"\xff\xd8")
+            if version == "3.3":
+                # Only push after FFmpeg returned the JPEG. A synchronous wait would time out.
+                source = runtime.media["synthetic34"]
+                assert source.session is not None
+                assert local.observed_at["wireless_electricity"] == "old"
+                camera.writer.write(pack_signal(KEY, 5, 8, {"dps": {"145": 73}}))
+                await camera.writer.drain()
+                async with asyncio.timeout(1):
+                    while source.session is not None:
+                        await asyncio.sleep(.01)
+            assert local.values == {"basic_indicator": True, "wireless_electricity": 73}
+            assert local.observed_at["wireless_electricity"] != "old"
+            assert camera.telemetry_requests == ([[145]] if version == "3.4" else [])
+            assert camera.tcp_connections == 1
+            assert not local._window_open()
+            return
         if battery:
             ready = asyncio.Event()
             lease = asyncio.create_task(runtime.battery_control(data["cameras"][0], lambda _: None, ready.set))
@@ -337,6 +375,7 @@ async def test_synthetic_lan_34_camera_reuses_tcp_and_pcmu_audio(monkeypatch, so
         # Video session 2: H.264 + PCMU audio stream over the SAME TCP 6668 connection.
         assert await asyncio.to_thread(inspect, relay.url) == {"video", "audio"}
         assert camera.tcp_connections == 1
+        assert not camera.telemetry_requests
         assert runtime.sources["synthetic34"]["audio_codec"] == "PCMU/8000/1"
         # DP write via protocol 3.4 CONTROL_NEW (cmd=13) over the shared socket.
         await runtime.local_request("synthetic34", "set", index="1", value=False)

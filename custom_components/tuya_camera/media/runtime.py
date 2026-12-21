@@ -11,6 +11,7 @@ from .cloud import CloudAccount, CloudSession, MediaAuthenticationError, MediaEr
 from .lan import SUPPORTED_LAN_VERSIONS, LanSession, LanSignaling, resolve_host
 from .rtsp import MediaSource, RtspServer
 
+SNAPSHOT_TELEMETRY_TIMEOUT = 3.0
 IDLE_REFRESH_TIMEOUT = 5.0
 MAX_MISSED_REFRESHES = 2
 
@@ -24,6 +25,7 @@ class MediaRuntime:
         self.ready = self.auth_required = False
         self.sources: dict = {}
         self.camera_status: dict = {}
+        self.telemetry_handlers: dict = {}
         self.media: dict[str, MediaSource] = {}
         self.legacy_wired: dict[str, dict] = {}
         self.persistent_cameras: dict[str, dict] = {}
@@ -41,9 +43,16 @@ class MediaRuntime:
         self.on_auth_required()
         self.on_change()
 
+    def count_activity(self, camera_id: str, event: str) -> None:
+        """Count attempts locally without polling a device or emitting per-frame updates."""
+        status = self.camera_status.setdefault(camera_id, {})
+        counts = status.setdefault("activity", {})
+        counts[event] = counts.get(event, 0) + 1
+
     def state(self, camera_id, state):
         previous = self.camera_status.get(camera_id, {})
         self.camera_status[camera_id] = {
+            **previous,
             "state": state, "cloud_wakes": previous.get("cloud_wakes", 0) + (state == "waking_cloud"),
             "last_video": time.time() if state == "video" else previous.get("last_video")}
         self.on_change()
@@ -84,10 +93,22 @@ class MediaRuntime:
                 lambda packet, c=camera, lan=use_lan: self._open(c, lan, packet),
                 lambda camera_id=cid: self.state(camera_id, "video"),
                 lambda failed, camera_id=cid: self.state(camera_id, "error" if failed else "standby"))
+            if use_lan and local.get("version") == "3.3" and any(
+                dp.get("code") == "wireless_electricity" for dp in schema
+            ):
+                self.media[cid].finish_snapshot = self._finish_snapshot
         self.server = RtspServer({self.sources[cid]["path"]: source for cid, source in self.media.items()})
         await self.server.start()
         self.ready = True
         self.on_change()
+
+    async def _finish_snapshot(self, session: LanSession) -> None:
+        """Wait for a pushed battery reading without sending another query."""
+        if session.failed.is_set():
+            return
+        with suppress(TimeoutError):
+            async with asyncio.timeout(SNAPSHOT_TELEMETRY_TIMEOUT):
+                await session.signaling.battery_received.wait()
 
     async def ensure_signaling(self, camera_id: str) -> LanSignaling:
         """Keep one shared TCP 6668 connection for always-on LAN cameras."""
@@ -156,6 +177,7 @@ class MediaRuntime:
         session = None
         signaling = None
         broker = wake = None
+        self.count_activity(cid, "media_starts")
         self._starting_media[cid] = self._starting_media.get(cid, 0) + 1
         try:
             async with asyncio.timeout(65):
@@ -209,6 +231,11 @@ class MediaRuntime:
                                 await asyncio.sleep(.3)
                     self.state(cid, "connecting_lan")
                     await session.start()
+                    # A snapshot can release the socket before the LAN worker polls it.
+                    if handler := self.telemetry_handlers.get(cid):
+                        handler(session.values)
+                        if session.signaling.version == "3.3":
+                            session.signaling.on_battery = handler
                     if broker:
                         owner, broker = broker, None
                         async def finish_wake():
@@ -272,6 +299,7 @@ class MediaRuntime:
                             await self._start_control(signaling)
                         except OSError:
                             await signaling.close()
+                            self.count_activity(cid, "control_cloud_wakes")
                             wake = CloudSession(self.account, camera, lambda *_: None)
                             await wake.start()
                             await asyncio.wait_for(wake.first_video.wait(), 20)

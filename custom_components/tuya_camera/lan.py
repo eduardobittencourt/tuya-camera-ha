@@ -180,6 +180,16 @@ class LocalCamera:
     def changed(self) -> None:
         async_dispatcher_send(self.hass, self._signal)
 
+    def media_telemetry(self, values: dict) -> None:
+        """Capture startup scalars without consuming events or opening a media window."""
+        if self._stopping.is_set():
+            return
+        scalars = {str(dp["id"]): values[str(dp["id"])] for dp in self.schema.values()
+                   if str(dp["id"]) in values and valid_scalar(dp, values[str(dp["id"])])}
+        if scalars:
+            self._apply({"dps": scalars})
+        self._wake.set()
+
     def media_activity(self, active: bool) -> None:
         """Share one LAN session across all media consumers; never wake media here."""
         if self._stopping.is_set():

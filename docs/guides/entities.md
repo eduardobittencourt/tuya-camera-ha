@@ -56,6 +56,16 @@ This uses the existing media path and can still need Tuya cloud signaling.
 Concurrent commands share that wake operation and are serialized. A fresh
 matching camera report is required to confirm each setting.
 
+On a fresh 3.4 battery-camera LAN connection, the integration requests missing
+readable settings and sensor values once before starting video. On 3.3 it relies
+on startup reports because extra queries can disrupt video. After returning a
+snapshot on 3.3, the integration keeps the same connection open for up to three
+seconds if the battery reading is still missing. A viewer can reuse it during
+that time. Check `last_observed` because the camera may omit the reading.
+
+Battery cameras skip automatic recovery snapshots after a media error. The next
+image or stream request can retry, including requests from dashboard previews.
+
 Standby performs no LAN discovery, polling or heartbeat. Last valid readings
 remain available with their original `last_observed` timestamp and
 `connection_active: false`; the LAN connection sensor turns off. Restored values
@@ -65,3 +75,22 @@ affect battery endurance, which has not been measured.
 
 See [architecture](../reference/architecture.md) for session ownership and
 [security](../reference/security.md) for credential storage.
+
+## Checking for unexpected camera activity
+
+Compare the camera's `media_activity` attribute before and after a quiet period.
+Counters start at zero (omitted until first use) and reset when the integration
+reloads. Reading the attribute does not request an image.
+
+- `image_requests` counts requests for a fresh image, including dashboard previews.
+- `recovery_snapshots` counts automatic image probes after a media error or stall.
+- `media_starts` counts attempts to open a shared media session. Several consumers
+  can use one session.
+- `control_cloud_wakes` counts cloud wake attempts when a LAN setting command
+  cannot establish direct contact. The separate `cloud_wakes` attribute counts
+  media wake attempts through MQTT.
+
+One request can increment several counters. They measure attempts, not confirmed
+physical wake-ups. Standby describes the integration's connection, not the
+camera's power state. Check `last_observed` on battery readings before comparing
+them. A restored reading can be older than its Home Assistant state change.

@@ -470,3 +470,27 @@ def test_main_level_preserves_unsupported_sps():
     for index, value in ((1, 100), (3, 31), (6, 40 + 1), (8, sps[8] ^ 0x04), (22, 8), (24, 0x7F)):
         changed = sps[:index] + bytes([value]) + sps[index + 1:]
         assert normalize_sps(changed) == changed
+
+
+@pytest.mark.parametrize("version,battery,cmd,ready", [
+    ("3.3", True, 10, True),
+    ("3.3", True, 8, False),
+    ("3.3", False, 10, False),
+    ("3.4", True, 16, False),
+])
+async def test_empty_query_reply_only_unblocks_legacy_battery_offer(version, battery, cmd, ready):
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    schema = [{"id": 145, "code": "wireless_electricity", "property": {"type": "value"}}] if battery else []
+    signaling = LanSignaling({"local": {"host": "127.0.0.1", "version": version,
+                                       "local_key": KEY.decode(), "schema": schema}}, "uid")
+    signaling._read_raw_frame = AsyncMock(side_effect=[
+        pack_signal(KEY, 1, cmd, {}, version=version), asyncio.IncompleteReadError(b"", 16),
+    ])
+    with pytest.raises(asyncio.IncompleteReadError):
+        await signaling._read_signals()
+    assert signaling.initial_report.is_set() is ready
+    assert not signaling.usable_report.is_set()
+    assert not signaling.battery_received.is_set()
+    assert not signaling.values and signaling.reports.empty()

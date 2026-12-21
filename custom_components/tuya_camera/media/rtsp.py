@@ -43,6 +43,7 @@ class MediaSource:
         self.sequence = {"video": 0, "audio": 0}
         self.parameters: dict[int, bytes] = {}
         self.monitor: asyncio.Task | None = None
+        self.finish_snapshot: Callable | None = None
         self.hevc = False
         self.audio_codec = "L16/8000/1"
         self.video_seen = False
@@ -215,6 +216,7 @@ class RtspConnection:
         self.sources, self.reader, self.writer = sources, reader, writer
         self.source = self.queue = self.sender = None
         self.channels = {}
+        self.snapshot = False
         self.session = secrets.token_hex(12)
         self.lock = asyncio.Lock()
 
@@ -301,6 +303,7 @@ class RtspConnection:
         if method == "OPTIONS":
             await self.response(seq, headers={"Public": "OPTIONS, DESCRIBE, SETUP, PLAY, TEARDOWN, GET_PARAMETER"})
         elif method == "DESCRIBE":
+            self.snapshot = headers.get("user-agent") == "TuyaCameraSnapshot"
             return await self.describe(seq, url, base_path)
         elif method == "SETUP" and self.source and self.sources.get(base_path) is self.source:
             return await self.setup(seq, path, headers)
@@ -332,4 +335,12 @@ class RtspConnection:
                 self.sender.cancel()
                 await asyncio.gather(self.sender, return_exceptions=True)
             if self.source and self.queue is not None:
-                await self.source.release(self.queue)
+                # The FFmpeg socket is already closed. Keep the last lease without
+                # holding the source lock so another viewer can reuse this session.
+                try:
+                    if (self.snapshot and self.sender and self.source.finish_snapshot
+                            and self.source.video_seen and self.source.consumers == {self.queue}
+                            and not asyncio.current_task().cancelling()):
+                        await self.source.finish_snapshot(self.source.session)
+                finally:
+                    await self.source.release(self.queue)

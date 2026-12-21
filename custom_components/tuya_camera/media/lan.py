@@ -17,6 +17,7 @@ from pathlib import Path
 
 from aioice import stun
 
+from ..lan import valid_scalar
 from .crypto import (
     authenticate,
     encrypt_raw,
@@ -85,6 +86,10 @@ class LanSignaling:
         self.seq = 0
         self.failed = asyncio.Event()
         self.initial_report = asyncio.Event()
+        self.battery_received = asyncio.Event()
+        self.on_battery: Callable[[dict], None] | None = None
+        self.battery = next((dp for dp in self.local.get("schema", [])
+                             if dp.get("code") == "wireless_electricity"), None)
         self.usable_report = asyncio.Event()
         self._initial_status_seen = False
         self.dp_replies = 0
@@ -146,6 +151,21 @@ class LanSignaling:
         self.task(self._heartbeat())
         await self.query_dps()
 
+    async def request_missing_telemetry(self) -> None:
+        """Ask once before the media offer, never during playback."""
+        schema = self.local.get("schema", [])
+        # Battery IPCs on 3.3 can drop the media offer after UPDATEDPS.
+        if self.version != "3.4" or not any(dp.get("code") == "wireless_electricity" for dp in schema):
+            return
+        missing = [
+            int(dp["id"]) for dp in schema
+            if "r" in dp.get("mode", "") and str(dp["id"]) not in self.values
+            and dp.get("property", {}).get("type") in ("bool", "enum", "value")
+            and dp.get("code") not in EVENT_CODES
+        ]
+        if missing:
+            await self.send(18, {"dpId": missing})
+
     async def query_dps(self) -> None:
         if self.version == "3.4":
             await self.send(16, {})
@@ -191,6 +211,10 @@ class LanSignaling:
                 self.dp_replies += 1
                 self.dp_reply_event.set()
             values = body.get("dps") or body.get("data", {}).get("dps") or {}
+            # A sleeping 3.3 IPC can acknowledge DP_QUERY before it starts
+            # pushing telemetry. Allow the offer without marking any value fresh.
+            if cmd == 10 and self.version == "3.3" and self.battery and not values:
+                self.initial_report.set()
             safe = {}
             for key, value in values.items():
                 key_str = str(key)
@@ -208,6 +232,12 @@ class LanSignaling:
                 if is_initial:
                     self._initial_status_seen = True
                 self.values.update(safe)
+                if self.battery:
+                    index = str(self.battery["id"])
+                    if index in safe and valid_scalar(self.battery, safe[index]):
+                        if self.on_battery and not self.battery_received.is_set():
+                            self.on_battery({index: safe[index]})
+                        self.battery_received.set()
                 self.usable_report.set()
                 if is_status_reply:
                     self.initial_report.set()
@@ -362,9 +392,10 @@ class LanSession(asyncio.DatagramProtocol):
     async def start(self) -> None:
         if self._owns_signaling:
             await self.signaling.start_io()
-            # Drain the initial status before offering, without issuing refresh queries.
+            # Only a newly owned socket needs startup telemetry.
             with suppress(TimeoutError):
                 await asyncio.wait_for(self.signaling.initial_report.wait(), 1)
+            await self.signaling.request_missing_telemetry()
         elif self.signaling.failed.is_set():
             raise ConnectionError("LAN signaling inactive")
         else:
