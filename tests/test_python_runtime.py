@@ -136,8 +136,8 @@ async def test_cancel_after_acquisition_retains_lease_for_cleanup():
     connection.reader.at_eof = lambda: False
     original = source.acquire
 
-    async def acquire_and_cancel():
-        queue = await original()
+    async def acquire_and_cancel(**kwargs):
+        queue = await original(**kwargs)
         asyncio.get_running_loop().call_soon(describing.cancel)
         return queue
 
@@ -166,6 +166,406 @@ async def test_runtime_uses_no_binary_and_unload_closes_listener(socket_enabled)
     assert not runtime.ready
     with pytest.raises(OSError):
         await asyncio.open_connection("127.0.0.1", port)
+
+
+def direct_runtime():
+    data = entry_data(LOGIN)
+    data["cameras"] = [
+        {"camera_id": cid, "local": {"host": "127.0.0.1", "version": "3.4", "media_password": "synthetic",
+                                     "schema": [{"code": "basic_indicator"}]}}
+        for cid in ("a", "b")
+    ]
+    return MediaRuntime(AsyncMock(), data, Mock(), Mock())
+
+
+async def test_optional_direct_bind_is_lazy_and_retries_after_failure(socket_enabled):
+    runtime = direct_runtime()
+    await runtime.start()
+    try:
+        assert not runtime.direct_servers
+        with patch.object(RtspServer, "start", side_effect=OSError):
+            assert await runtime.direct_url("a") is None
+        assert runtime.ready
+        assert runtime.server.server.is_serving()
+        assert not runtime.direct_servers
+        assert await runtime.direct_url("b")
+        first, second = await asyncio.gather(runtime.direct_url("a"), runtime.direct_url("a"))
+        assert first == second
+        assert first != runtime.source_url("a")
+        assert first.startswith("rtsp://127.0.0.1:")
+    finally:
+        await runtime.stop()
+    assert await runtime.direct_url("a") is None
+
+
+async def test_cancelled_direct_lookup_closes_bound_socket(socket_enabled):
+    runtime = direct_runtime()
+    await runtime.start()
+    bound = asyncio.Event()
+    ports = []
+    start_serving = asyncio.Server.start_serving
+
+    async def delayed_start(server):
+        await start_serving(server)
+        ports.append(server.sockets[0].getsockname()[1])
+        bound.set()
+        await asyncio.Event().wait()
+
+    try:
+        with patch.object(asyncio.Server, "start_serving", delayed_start):
+            lookup = asyncio.create_task(runtime.direct_url("a"))
+            await asyncio.wait_for(bound.wait(), 2)
+            lookup.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await lookup
+        assert not runtime.direct_servers
+        with pytest.raises(OSError):
+            await asyncio.open_connection("127.0.0.1", ports[0])
+        assert await runtime.direct_url("a")
+    finally:
+        await runtime.stop()
+
+
+async def test_unload_during_direct_bind_closes_listener(socket_enabled):
+    runtime = direct_runtime()
+    await runtime.start()
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    bind = RtspServer.start
+    listeners = []
+
+    async def delayed_start(server):
+        await bind(server)
+        listeners.append(server)
+        started.set()
+        await resume.wait()
+
+    with patch.object(RtspServer, "start", delayed_start):
+        lookup = asyncio.create_task(runtime.direct_url("a"))
+        await asyncio.wait_for(started.wait(), 2)
+        asyncio.get_running_loop().call_soon(resume.set)
+        await asyncio.wait_for(runtime.stop(), 2)
+        assert await lookup is None
+    assert not runtime.direct_servers
+    assert listeners[0].server is None
+
+
+async def test_direct_playback_slots_require_valid_describe(socket_enabled):
+    runtime = direct_runtime()
+    await runtime.start()
+    url = await runtime.direct_url("a")
+    other = await runtime.direct_url("b")
+    first, second = (runtime.direct_servers[cid] for cid in ("a", "b"))
+    session = AsyncMock(hevc=False, audio_codec="PCMU/8000/1", failed=asyncio.Event())
+    runtime.media["a"].factory = AsyncMock(return_value=session)
+    writers = []
+
+    async def connect(server):
+        reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+        writers.append(writer)
+        return reader, writer
+
+    async def options(server):
+        reader, writer = await connect(server)
+        writer.write(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+        await writer.drain()
+        assert b"200 OK" in await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 1)
+
+    async def describe(path, status):
+        reader, writer = await connect(first)
+        writer.write(f"DESCRIBE {path} RTSP/1.0\r\nCSeq: 2\r\n\r\n".encode())
+        await writer.drain()
+        assert status in await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+
+    try:
+        assert first.limit == 4
+        for _ in range(first.limit):
+            await options(first)
+        await describe(other, b"404")
+        assert not first.clients
+        runtime.media["a"].factory.assert_not_awaited()
+        for _ in range(first.limit):
+            await describe(url, b"200 OK")
+        assert len(first.clients) == 4
+        assert len(first.pending) == 4
+        await describe(url, b"503")
+        assert await runtime.direct_url("a") is None
+        assert await runtime.direct_url("b") == other
+        await options(second)
+        await options(runtime.server)
+        assert len(second.pending) == 1
+        assert len(runtime.server.clients) == 1
+    finally:
+        await asyncio.wait_for(runtime.stop(), 2)
+        for writer in writers:
+            writer.close()
+            await writer.wait_closed()
+    assert not runtime.direct_servers
+    assert not first.tasks
+    assert not second.tasks
+    assert not first.pending
+    session.close.assert_awaited_once()
+
+
+async def rtsp_request(reader, writer, method, url, header=""):
+    writer.write(f"{method} {url} RTSP/1.0\r\nCSeq: 1\r\n{header}\r\n".encode())
+    await writer.drain()
+    response = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 2)
+    assert response.startswith(b"RTSP/1.0 200 ")
+    if method == "DESCRIBE":
+        length = int(response.split(b"Content-Length: ")[1].split(b"\r")[0])
+        await asyncio.wait_for(reader.readexactly(length), 2)
+
+
+async def start_rtsp_playback(reader, writer, url):
+    await rtsp_request(reader, writer, "SETUP", url + "/video",
+                       "Transport: RTP/AVP/TCP;unicast;interleaved=0-1\r\n")
+    await rtsp_request(reader, writer, "PLAY", url)
+
+
+async def test_direct_disconnect_during_startup_preserves_ha_availability(hass, socket_enabled):
+    from custom_components.tuya_camera.camera import TuyaCamera
+
+    runtime = direct_runtime()
+    await runtime.start()
+    runtime.sources["a"]["audio_codec"] = "PCMU/8000/1"
+    relay = Mock(active_processes=0, snapshot=AsyncMock(return_value=b"jpeg"), url="http://127.0.0.1/relay")
+    entry = Mock()
+    entry.runtime_data.media = runtime
+    entry.runtime_data.relays = {"a": relay}
+    camera = TuyaCamera(entry, {"camera_id": "a", "camera_name": "Synthetic"})
+    camera.hass = hass
+    camera.entity_id = "camera.synthetic"
+    started = asyncio.Event()
+
+    async def start():
+        started.set()
+        await asyncio.Future()
+
+    session = AsyncMock()
+    session.start.side_effect = start
+    signaling = AsyncMock()
+    runtime.ensure_signaling = AsyncMock(return_value=signaling)
+    runtime._lan_session = Mock(return_value=session)
+    try:
+        url = await camera.stream_source()
+        direct = runtime.direct_servers["a"]
+        _, writer = await asyncio.open_connection("127.0.0.1", direct.port)
+        writer.write(f"DESCRIBE {url} RTSP/1.0\r\nCSeq: 1\r\n\r\n".encode())
+        await asyncio.wait_for(started.wait(), 2)
+        writer.close()
+        await writer.wait_closed()
+        await asyncio.wait_for(asyncio.gather(*direct.tasks), 2)
+        session.close.assert_awaited_once()
+        signaling.close.assert_not_awaited()
+        assert not runtime.media["a"].consumers
+        assert camera.available
+        assert camera.extra_state_attributes["connection_status"] == "standby"
+        assert await camera.async_camera_image() == b"jpeg"
+        with patch("custom_components.tuya_camera.camera.get_dynamic_camera_stream_settings", AsyncMock()), \
+             patch("custom_components.tuya_camera.camera.create_stream") as create:
+            assert await camera.async_create_stream() is create.return_value
+    finally:
+        await runtime.stop()
+
+
+async def test_cancelled_lan_recovery_preserves_existing_error():
+    runtime = direct_runtime()
+    camera = runtime.data["cameras"][0]
+    runtime.persistent_cameras["a"] = camera
+    runtime.state("a", "error")
+    runtime.ensure_signaling = AsyncMock(side_effect=asyncio.CancelledError)
+    with pytest.raises(asyncio.CancelledError):
+        await runtime._open(camera, True, Mock())
+    assert runtime.camera_status["a"]["state"] == "error"
+    assert not runtime._starting_media
+
+
+async def test_cached_direct_url_waits_for_a_released_slot(socket_enabled, monkeypatch):
+    from custom_components.tuya_camera.media import rtsp
+
+    monkeypatch.setattr(rtsp, "MAX_DIRECT_CLIENTS", 1)
+    runtime = direct_runtime()
+    await runtime.start()
+    source = runtime.media["a"]
+    source.factory = AsyncMock(side_effect=lambda _: AsyncMock(
+        hevc=False, audio_codec="PCMU/8000/1", failed=asyncio.Event(),
+    ))
+    writers = []
+    try:
+        url = await runtime.direct_url("a")
+        server = runtime.direct_servers["a"]
+        reader, first = await asyncio.open_connection("127.0.0.1", server.port)
+        writers.append(first)
+        await rtsp_request(reader, first, "DESCRIBE", url)
+        assert await runtime.direct_url("a") is None
+        cached, second = await asyncio.open_connection("127.0.0.1", server.port)
+        writers.append(second)
+        waiting = asyncio.Event()
+        acquire = server._direct_slots.acquire
+
+        async def wait_for_slot():
+            waiting.set()
+            return await acquire()
+
+        with patch.object(server._direct_slots, "acquire", wait_for_slot):
+            request = asyncio.create_task(rtsp_request(cached, second, "DESCRIBE", url))
+            try:
+                await asyncio.wait_for(waiting.wait(), 2)
+                assert not request.done()
+                assert len(source.consumers) == 1
+            finally:
+                first.close()
+                await asyncio.wait_for(request, 2)
+        assert len(server.clients) == 1
+        assert len(source.consumers) == 1
+    finally:
+        for writer in writers:
+            writer.close()
+        await runtime.stop()
+
+
+async def test_direct_play_deadline_only_expires_idle_viewer(socket_enabled, monkeypatch):
+    from custom_components.tuya_camera.media import rtsp
+
+    monkeypatch.setattr(rtsp, "DIRECT_PLAY_TIMEOUT", .3)
+    runtime = direct_runtime()
+    await runtime.start()
+    session = AsyncMock(hevc=False, audio_codec="PCMU/8000/1", failed=asyncio.Event())
+    source = runtime.media["a"]
+    source.factory = AsyncMock(return_value=session)
+    writers = []
+    try:
+        url = await runtime.direct_url("a")
+        server = runtime.direct_servers["a"]
+        active, viewer = await asyncio.open_connection("127.0.0.1", server.port)
+        writers.append(viewer)
+        await rtsp_request(active, viewer, "DESCRIBE", url)
+        await start_rtsp_playback(active, viewer, url)
+        idle, stalled = await asyncio.open_connection("127.0.0.1", server.port)
+        writers.append(stalled)
+        await rtsp_request(idle, stalled, "DESCRIBE", url)
+        await rtsp_request(idle, stalled, "GET_PARAMETER", url)
+        assert await asyncio.wait_for(idle.read(), 2) == b""
+        await rtsp_request(active, viewer, "GET_PARAMETER", url)
+        assert len(source.consumers) == 1
+        session.close.assert_not_awaited()
+    finally:
+        for writer in writers:
+            writer.close()
+        await runtime.stop()
+    session.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("playing", [False, True])
+async def test_failed_direct_session_releases_camera_for_internal_reader(socket_enabled, playing):
+    runtime = direct_runtime()
+    await runtime.start()
+    first, replacement = [
+        AsyncMock(hevc=False, audio_codec="PCMU/8000/1", failed=asyncio.Event()) for _ in range(2)
+    ]
+    source = runtime.media["a"]
+    source.factory = AsyncMock(side_effect=[first, replacement])
+    writers = []
+    try:
+        url = await runtime.direct_url("a")
+        direct = runtime.direct_servers["a"]
+        reader, writer = await asyncio.open_connection("127.0.0.1", direct.port)
+        writers.append(writer)
+        await rtsp_request(reader, writer, "DESCRIBE", url)
+        if playing:
+            await start_rtsp_playback(reader, writer, url)
+        await rtsp_request(reader, writer, "GET_PARAMETER", url)
+        first.failed.set()
+        # No TEARDOWN, client disconnect or additional request to trigger cleanup.
+        await asyncio.wait_for(asyncio.shield(source.monitor), 1)
+        assert await asyncio.wait_for(reader.read(), 1) == b""
+        await asyncio.wait_for(asyncio.gather(*direct.tasks), 1)
+        assert not source.consumers
+        assert not direct.clients
+        first.close.assert_awaited_once()
+        internal, relay = await asyncio.open_connection("127.0.0.1", runtime.server.port)
+        writers.append(relay)
+        await rtsp_request(internal, relay, "DESCRIBE", runtime.source_url("a"))
+        assert source.session is replacement
+    finally:
+        for writer in writers:
+            writer.close()
+        await runtime.stop()
+    replacement.close.assert_awaited_once()
+
+
+async def test_direct_handshake_is_bounded_across_options(socket_enabled, monkeypatch):
+    from custom_components.tuya_camera.media import rtsp
+
+    monkeypatch.setattr(rtsp, "MAX_PENDING_DIRECT", 1)
+    monkeypatch.setattr(rtsp, "DIRECT_HANDSHAKE_TIMEOUT", .25)
+    runtime = direct_runtime()
+    await runtime.start()
+    url = await runtime.direct_url("a")
+    server = runtime.direct_servers["a"]
+    reader, writer = await asyncio.open_connection("127.0.0.1", server.port)
+    try:
+        async with asyncio.timeout(2):
+            writer.write(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+            assert b"200 OK" in await reader.readuntil(b"\r\n\r\n")
+            assert await runtime.direct_url("a") is None
+            rejected, extra = await asyncio.open_connection("127.0.0.1", server.port)
+            try:
+                assert await rejected.read() == b""
+            finally:
+                extra.close()
+                await extra.wait_closed()
+            while not reader.at_eof():
+                writer.write(b"OPTIONS * RTSP/1.0\r\nCSeq: 2\r\n\r\n")
+                if not await reader.read(1024):
+                    break
+                await asyncio.sleep(.03)
+            assert await runtime.direct_url("a") == url
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await runtime.stop()
+
+
+@pytest.mark.parametrize(("initial", "negotiated", "silence"), [
+    ("L16/8000/1", "PCMU/8000/1", b"\xfe"),
+    ("PCMA/8000/1", "PCMA/8000/1", b"\xd5"),
+    ("PCMU/8000/1", "PCMU/8000/1", b"\xfe"),
+])
+async def test_cached_direct_url_keeps_g711_when_camera_switches_to_l16(initial, negotiated, silence):
+    session = AsyncMock()
+    session.audio_codec = initial
+    session.failed = asyncio.Event()
+    source = MediaSource(AsyncMock(return_value=session), Mock())
+    direct = await source.acquire(direct=True)
+    try:
+        source.packet("audio", bytes(8), 4, False)
+        assert direct.empty()
+        assert negotiated in source.sdp("rtsp://127.0.0.1/direct", queue=direct)
+        session.audio_codec = "L16/8000/1"
+        internal = await source.acquire()
+        assert "L16/8000/1" in source.sdp("rtsp://127.0.0.1/internal", queue=internal)
+        # Signed big-endian samples +4096 and -4096 distinguish the two laws and byte orders.
+        pcm = b"\x10\x00\xf0\x00" * 80
+        source.packet("audio", pcm, 164, False)
+        _, native = direct.get_nowait()
+        _, raw = internal.get_nowait()
+        assert native[:12] == raw[:12]
+        expected = b"\xaf\x2f" if negotiated.startswith("PCMU") else b"\x85\x1a"
+        assert native[12:] == expected * 80
+        assert raw[12:] == pcm
+        session.audio_codec = "PCMA/8000/1" if negotiated.startswith("PCMU") else "PCMU/8000/1"
+        source.packet("audio", b"\xd5" * 160 if negotiated.startswith("PCMU") else b"\xff" * 160, 324, False)
+        assert direct.get_nowait()[1][12:] == silence * 160
+        assert internal.empty()
+        await source.release(direct)
+        assert not source._direct
+        assert source.session is session
+        await source.release(internal)
+    finally:
+        await source.stop()
+    session.close.assert_awaited_once()
 
 
 async def test_rtsp_shares_session_and_stops_after_last_reader(socket_enabled):
@@ -455,7 +855,7 @@ async def test_runtime_selects_lan_for_34_wired_camera_offline_and_reuses_signal
     assert not runtime.signalings
 
 
-async def test_camera_stream_source_keeps_aac_relay_for_ha_hls_compatibility():
+async def test_camera_routes_native_audio_without_changing_ha_stream(hass):
     from custom_components.tuya_camera.camera import TuyaCamera
 
     entry = Mock()
@@ -463,19 +863,62 @@ async def test_camera_stream_source_keeps_aac_relay_for_ha_hls_compatibility():
     runtime.media.ready = True
     runtime.media.auth_required = False
     runtime.media.camera_status = {}
-    runtime.media.source_url.return_value = "rtsp://127.0.0.1:9999/cam"
+    runtime.media.direct_url = AsyncMock(return_value="rtsp://127.0.0.1:9999/cam")
     runtime.relays = {"cam": Mock(url="http://127.0.0.1:8888/cam.ts", active_processes=0)}
     entry.runtime_data = runtime
     camera = TuyaCamera(entry, {"camera_id": "cam", "camera_name": "Baby"})
 
-    for source in (
-        {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "PCMU/8000/1"},
-        {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "PCMA/8000/1"},
-        {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "L16/8000/1"},
-        {"transport": "lan", "persistent": False, "hevc": False, "audio_codec": "PCMU/8000/1"},
-    ):
-        runtime.media.sources = {"cam": source}
-        assert await camera.stream_source() == "http://127.0.0.1:8888/cam.ts"
+    camera.hass = hass
+    camera.entity_id = "camera.synthetic"
+    relay_url = runtime.relays["cam"].url
+    profile = {"transport": "lan", "persistent": True, "hevc": False, "audio_codec": "PCMU/8000/1"}
+    runtime.media.sources = {"cam": profile}
+    runtime.media.ready = False
+    assert await camera.stream_source() is None
+    assert await camera.async_create_stream() is None
+    runtime.media.ready = True
+
+    # Hold HA's preference lookup open while a direct consumer requests the URL.
+    started = asyncio.Event()
+    resume = asyncio.Event()
+    settings = Mock()
+
+    async def preferences(_hass, _entity_id):
+        started.set()
+        await resume.wait()
+        return settings
+
+    with patch("custom_components.tuya_camera.camera.get_dynamic_camera_stream_settings", preferences), \
+         patch("custom_components.tuya_camera.camera.create_stream") as create:
+        first = asyncio.create_task(camera.async_create_stream())
+        await asyncio.wait_for(started.wait(), 2)
+        second = asyncio.create_task(camera.async_create_stream())
+        try:
+            assert await camera.stream_source() == runtime.media.direct_url.return_value
+        finally:
+            resume.set()
+        streams = await asyncio.gather(first, second)
+        assert streams == [create.return_value, create.return_value]
+        create.assert_called_once_with(hass, relay_url, options=camera.stream_options,
+                                       dynamic_stream_settings=settings, stream_label=camera.entity_id)
+        camera.stream.set_update_callback.assert_called_once_with(camera.async_write_ha_state)
+
+    for attrs in ({"persistent": False}, {"transport": "cloud"}, {"hevc": True}, {"hevc": None},
+                  {"audio_codec": "L16/8000/1"}, {"audio_codec": "PCMU/16000/1"}, {"audio_codec": ""}):
+        runtime.media.sources["cam"] = {**profile, **attrs}
+        assert await camera.stream_source() == relay_url
+    runtime.media.sources["cam"] = {**profile, "audio_codec": "PCMA/8000/1"}
+    assert await camera.stream_source() == runtime.media.direct_url.return_value
+    assert await camera.async_create_stream() is streams[0]
+    runtime.media.direct_url.return_value = None
+    assert await camera.stream_source() == relay_url
+
+    async def codec_changed(camera_id):
+        runtime.media.sources[camera_id]["audio_codec"] = "L16/8000/1"
+        return "rtsp://127.0.0.1:9999/cam"
+
+    runtime.media.direct_url.side_effect = codec_changed
+    assert await camera.stream_source() == relay_url
 
 
 async def test_runtime_invalidates_shared_signaling_on_startup_timeout_and_suppresses_refresh(socket_enabled):

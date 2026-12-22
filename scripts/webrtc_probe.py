@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Receive actual H.264/Opus from a synthetic go2rtc endpoint (test tooling)."""
+"""Receive actual H.264 and Opus or G.711 from a synthetic go2rtc endpoint (test tooling)."""
 from __future__ import annotations
 
 import argparse
@@ -53,12 +53,12 @@ class LoopbackConnection(Connection):
             super().request_received(message, addr, protocol)
 
 
-def add_receivers(peer):
+def add_receivers(peer, audio_codec="opus"):
     """Create the pinned aiortc gatherers with the probe's loopback-only factory."""
     # This synchronous scope restores the factory before any coroutine can run.
     # The resulting connections retain their guard throughout peer negotiation.
     with patch.object(rtcicetransport, "Connection", LoopbackConnection):
-        for kind, codec in (("video", "video/H264"), ("audio", "audio/opus")):
+        for kind, codec in (("video", "video/H264"), ("audio", f"audio/{audio_codec}")):
             transceiver = peer.addTransceiver(kind, direction="recvonly")
             transceiver.setCodecPreferences([c for c in RTCRtpReceiver.getCapabilities(kind).codecs if c.mimeType == codec])
 
@@ -73,7 +73,7 @@ def loopback_answer(sdp: str) -> RTCSessionDescription:
     return RTCSessionDescription(sdp=sdp, type="answer")
 
 
-async def run(port: int):
+async def run(port: int, audio_codec: str = "opus"):
     """Receive synthetic media from the fixed local go2rtc camera route."""
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("The synthetic WebRTC API port must be between 1 and 65535")
@@ -92,7 +92,7 @@ async def run(port: int):
 
     peer.on("track", lambda track: tasks.append(asyncio.create_task(receive(track))))
     try:
-        add_receivers(peer)
+        add_receivers(peer, audio_codec)
         await peer.setLocalDescription(await peer.createOffer())
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=35), trust_env=False) as session, session.post(
             endpoint, data=peer.localDescription.sdp, headers={"Content-Type": "application/sdp"},
@@ -109,7 +109,8 @@ async def run(port: int):
                 raise ValueError("The synthetic WebRTC answer exceeds the size limit")
             await peer.setRemoteDescription(loopback_answer(answer.decode("utf-8")))
         await asyncio.wait_for(ready.wait(), 25)
-        print("Received H.264 video and Opus audio via WebRTC")
+        label = "Opus" if audio_codec == "opus" else audio_codec
+        print(f"Received H.264 video and {label} audio via WebRTC")
     finally:
         for task in tasks:
             task.cancel()
@@ -120,4 +121,6 @@ async def run(port: int):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("port", type=int, help="Local synthetic go2rtc API port")
-    asyncio.run(run(parser.parse_args().port))
+    parser.add_argument("--audio", choices=("opus", "PCMU", "PCMA"), default="opus")
+    args = parser.parse_args()
+    asyncio.run(run(args.port, args.audio))

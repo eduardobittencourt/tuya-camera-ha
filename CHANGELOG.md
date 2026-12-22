@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.1 — WebRTC audio and startup
+
+- Restore direct WebRTC playback with sound on persistent LAN cameras that
+  send H.264 and mono PCMU or PCMA at 8 kHz. This also fixes a fallback to
+  MSE in the WebRTC Camera card when it could only negotiate video over WebRTC.
+- Keep AAC audio for Home Assistant HLS and recordings, including while
+  WebRTC is active. Battery cameras and sources requiring conversion keep
+  their existing playback path.
+
+Existing installations can update in place. No dashboard changes are needed.
+
 ## 0.5.0 — Local video, baby monitors and battery cameras
 
 - Add LAN video and controls for compatible Tuya 3.4 cameras. Always-on

@@ -6,7 +6,7 @@
 
 All camera protocols run as Python tasks inside `custom_components/tuya_camera`.
 `api.py` and the vendored mobile client handle account login and provisioning.
-`media/runtime.py` owns account-scoped camera sessions and a private RTSP server.
+`media/runtime.py` owns account-scoped camera sessions and private RTSP listeners.
 Sessions are started on demand, shared among consumers and closed after the last
 consumer leaves, with a bounded shutdown grace.
 
@@ -34,17 +34,41 @@ ports, bounded reader queues, detected audio codecs (`PCMU`/`PCMA`/`L16`), and
 `sprop-parameter-sets` when H.264 parameters are available. `media/h264.py`
 conservatively lowers overstated H.264 Main Level 5.1 SPS headers to 3.1 for
 supported 720p layouts without re-encoding so strict WebRTC decoders accept the
-stream. Stalled readers are disconnected. `transcoder.py` runs HA's FFmpeg on
-demand for streaming and snapshots: H.264 is copied, H.265 becomes H.264 at 720p
-/ 15 fps, and audio is normalized to AAC for Home Assistant HLS compatibility.
-Snapshots are fresh JPEG frames.
+stream. Stalled readers are disconnected.
+
+For persistent LAN cameras with H.264 and known mono PCMU or PCMA at 8 kHz,
+`stream_source()` gives WebRTC providers and other direct consumers the private
+RTSP source. The first eligible request opens a separate loopback listener for
+that camera. Up to eight pending connections have five seconds each to send
+a DESCRIBE with the correct path before claiming one of four viewing slots.
+Once the camera is ready, a direct reader has ten seconds to start playback.
+A failed camera session closes direct connections even before PLAY, so an
+idle reader cannot block recovery for snapshots or recordings.
+If binding fails or either limit is reached, new source lookups return the
+relay URL. A URL does not reserve a slot. Within the handshake deadline, a
+valid DESCRIBE can wait up to one second for a viewer to leave before the
+server responds with 503. Disconnecting during LAN startup restores the
+previous camera state. Snapshots, recordings and HLS use an independent
+internal listener.
+
+Other profiles and unknown codecs use the FFmpeg relay. If a camera switches
+to L16 after a direct URL was issued, new source lookups select the relay.
+Readers reusing that URL receive PCMU for L16. If audio changes during playback,
+the direct reader keeps its negotiated G.711 format through sample conversion.
+Matching G.711 packets pass through unchanged.
+
+Home Assistant's HLS and recording worker drops G.711 audio. The camera's
+`async_create_stream()` therefore always uses the AAC relay and shares one
+Stream per entity. The relay and direct RTSP readers share the camera session.
+`transcoder.py` runs HA's FFmpeg on demand, copying H.264 or converting H.265
+to H.264 at 720p / 15 fps. Snapshots are fresh JPEG frames.
 
 ## Dependencies and compatibility
 
 The integration manifest is authoritative for runtime dependency versions.
 The vendored mobile client handles account API access; TinyTuya handles relevant
 local-control profiles, Paho MQTT handles signaling, and aiortc/aioice handle
-WebRTC. HA provides FFmpeg and Stream.
+WebRTC. HA provides FFmpeg, Stream and the audioop-lts G.711 conversion routines.
 
 The aiortc requirement is pinned to an immutable upstream commit for PyAV
 compatibility. Installation requires GitHub and Python package-index access;

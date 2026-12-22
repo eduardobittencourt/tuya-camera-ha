@@ -35,6 +35,8 @@ class MediaRuntime:
         self._starting_media: dict[str, int] = {}
         self._missed_refreshes: dict[str, int] = {}
         self.server = None
+        self._direct_lock = asyncio.Lock()
+        self.direct_servers: dict[str, RtspServer] = {}
         self.configs = {}
         self.account = CloudAccount(session, data, self._reauth)
 
@@ -160,6 +162,25 @@ class MediaRuntime:
     def source_url(self, camera_id):
         return f"rtsp://127.0.0.1:{self.server.port}{self.sources[camera_id]['path']}"
 
+    async def direct_url(self, camera_id: str) -> str | None:
+        """Bind only for eligible viewers. Leave the relay usable on failure."""
+        async with self._direct_lock:
+            if not self.ready or camera_id not in self.persistent_cameras:
+                return None
+            server = self.direct_servers.get(camera_id)
+            if server is None:
+                path = "/" + secrets.token_urlsafe(24)
+                server = RtspServer({path: self.media[camera_id]}, direct=True)
+                try:
+                    await server.start()
+                except OSError:
+                    return None
+                self.direct_servers[camera_id] = server
+                self.sources[camera_id]["direct_path"] = path
+            if not self.ready or not server.available:
+                return None
+            return f"rtsp://127.0.0.1:{server.port}{self.sources[camera_id]['direct_path']}"
+
     def _lan_session(self, camera, packet, signaling=None):
         cid = camera["camera_id"]
         local = dict(camera["local"])
@@ -177,6 +198,7 @@ class MediaRuntime:
         session = None
         signaling = None
         broker = wake = None
+        previous_state = self.camera_status.get(cid, {}).get("state", "standby")
         self.count_activity(cid, "media_starts")
         self._starting_media[cid] = self._starting_media.get(cid, 0) + 1
         try:
@@ -252,6 +274,10 @@ class MediaRuntime:
         except BaseException as err:
             if session:
                 await session.close()
+            if isinstance(err, asyncio.CancelledError) and cid in self.persistent_cameras:
+                # A viewer can leave before the shared LAN session has started.
+                self.state(cid, previous_state)
+                raise
             if signaling is not None and not isinstance(err, asyncio.CancelledError):
                 if self.command_signalings.get(cid) is signaling:
                     self.command_signalings.pop(cid)
@@ -444,6 +470,9 @@ class MediaRuntime:
 
     async def stop(self):
         self.ready = False
+        async with self._direct_lock:
+            await asyncio.gather(*(server.stop() for server in self.direct_servers.values()))
+            self.direct_servers.clear()
         if self.server:
             await self.server.stop()
             self.server = None

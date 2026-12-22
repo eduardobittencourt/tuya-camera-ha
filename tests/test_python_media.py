@@ -6,12 +6,16 @@ import os
 import re
 import struct
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import av
 import pytest
 from aioice import stun
+from homeassistant.components.stream.const import HLS_PROVIDER
+from homeassistant.setup import async_setup_component
 
+from custom_components.tuya_camera.camera import TuyaCamera
 from custom_components.tuya_camera.lan import LocalCamera
 from custom_components.tuya_camera.media import lan
 from custom_components.tuya_camera.media.crypto import (
@@ -26,6 +30,8 @@ from custom_components.tuya_camera.media.kcp import KCP
 from custom_components.tuya_camera.media.rtsp import MediaSource, RtspServer
 from custom_components.tuya_camera.media.runtime import MediaRuntime
 from custom_components.tuya_camera.transcoder import FfmpegRelay
+
+from .test_media import inspect_hls_segment, inspect_webrtc
 
 pytestmark = pytest.mark.media
 KEY = b"0123456789abcdef"
@@ -290,11 +296,48 @@ async def test_synthetic_lan_camera_through_python_rtsp_and_ffmpeg(
     assert source.session is None
 
 
-@pytest.mark.parametrize("battery, cold, version", [
-    (False, False, "3.4"), (True, False, "3.4"), (True, True, "3.4"), (True, True, "3.3"),
+async def inspect_shared_playback(hass, entity, runtime, ffmpeg, tmp_path, codec):
+    """Keep HA's HLS reader active while a second consumer negotiates native G.711."""
+    assert await async_setup_component(hass, "stream", {})
+    assert await async_setup_component(hass, "camera", {})
+    entity.hass = hass
+    entity.entity_id = "camera.synthetic34"
+    stream = await entity.async_create_stream()
+    assert stream is not None
+    output = stream.add_provider(HLS_PROVIDER)
+    try:
+        await stream.start()
+        async with asyncio.timeout(35):
+            while not output.get_segments():
+                await asyncio.sleep(.05)
+        session = runtime.media["synthetic34"].session
+        assert session is not None
+        url = await entity.stream_source()
+        assert url == await runtime.direct_url("synthetic34")
+        assert url != runtime.source_url("synthetic34")
+        before = output.last_sequence
+        await inspect_webrtc(url, ffmpeg, tmp_path, codec)
+        # Require a whole new segment even if HLS advanced during the probe.
+        after = max(before, output.last_sequence)
+        async with asyncio.timeout(35):
+            while True:
+                fresh = next((s for s in output.get_segments() if s.sequence > after and s.complete), None)
+                if fresh:
+                    break
+                await asyncio.sleep(.05)
+        await asyncio.to_thread(inspect_hls_segment, fresh)
+        assert runtime.media["synthetic34"].session is session
+    finally:
+        await stream.remove_provider(output)
+        await stream.stop()
+
+
+@pytest.mark.parametrize("battery, cold, version, audio_pt", [
+    (False, False, "3.4", 0), (False, False, "3.4", 8), (True, False, "3.4", 0),
+    (True, True, "3.4", 0), (True, True, "3.3", 0),
 ])
 async def test_synthetic_camera_shared_socket_and_snapshot_telemetry(
-    monkeypatch, socket_enabled, battery, cold, version, hass,
+    monkeypatch, socket_enabled, battery, cold, version, audio_pt, hass, tmp_path,
 ):
     ffmpeg = os.environ.get("TEST_FFMPEG_BINARY")
     if not ffmpeg:
@@ -307,7 +350,7 @@ async def test_synthetic_camera_shared_socket_and_snapshot_telemetry(
     raw, _ = await process.communicate()
     assert process.returncode == 0
     nals = [part for part in re.split(b"\x00\x00\x00?\x01", raw) if part]
-    camera = SyntheticCamera(nals, version=version, audio_rtp_pt=0)
+    camera = SyntheticCamera(nals, version=version, audio_rtp_pt=audio_pt)
     transport, _ = await asyncio.get_running_loop().create_datagram_endpoint(lambda: camera, local_addr=("127.0.0.1", 0))
     signaling_server = await asyncio.start_server(camera.signaling, "127.0.0.1", 0)
     monkeypatch.setattr(lan, "SIGNAL_PORT", signaling_server.sockets[0].getsockname()[1])
@@ -373,11 +416,18 @@ async def test_synthetic_camera_shared_socket_and_snapshot_telemetry(
         jpeg = await relay.snapshot()
         assert jpeg and jpeg.startswith(b"\xff\xd8")
         assert camera.tcp_connections == 1
-        # Video session 2: H.264 + PCMU audio stream over the SAME TCP 6668 connection.
+        # Video session 2: H.264 + G.711 audio over the same TCP 6668 connection.
         assert await asyncio.to_thread(inspect, relay.url) == {"video", "audio"}
         assert camera.tcp_connections == 1
         assert not camera.telemetry_requests
-        assert runtime.sources["synthetic34"]["audio_codec"] == "PCMU/8000/1"
+        codec = "PCMU" if audio_pt == 0 else "PCMA"
+        assert runtime.sources["synthetic34"]["audio_codec"] == f"{codec}/8000/1"
+        entry = SimpleNamespace(runtime_data=SimpleNamespace(media=runtime, relays={"synthetic34": relay}))
+        entity = TuyaCamera(entry, data["cameras"][0])
+        if battery:
+            assert await entity.stream_source() == relay.url
+        else:
+            await inspect_shared_playback(hass, entity, runtime, ffmpeg, tmp_path, codec)
         # DP write via protocol 3.4 CONTROL_NEW (cmd=13) over the shared socket.
         await runtime.local_request("synthetic34", "set", index="1", value=False)
         report = await runtime.local_request("synthetic34", "receive")
