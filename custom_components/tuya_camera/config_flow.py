@@ -123,6 +123,22 @@ def entry_data(login: LoginResult) -> dict:
     }
 
 
+def _preserved_indeterminate_cameras(
+    previous_cameras: list[dict],
+    indeterminate_ids: frozenset[str],
+    discovered_ids: set[str],
+) -> list[dict]:
+    if not indeterminate_ids:
+        return []
+    return [
+        dict(camera)
+        for camera in previous_cameras
+        if isinstance(camera, dict)
+        and camera.get("camera_id") in indeterminate_ids
+        and camera["camera_id"] not in discovered_ids
+    ]
+
+
 def _merge_previous_cameras(
     data: dict,
     previous_cameras: list[dict],
@@ -145,17 +161,13 @@ def _merge_previous_cameras(
             pending_refresh.append(camera["camera_id"])
         else:
             merged.append(camera)
-    if indeterminate_ids:
-        discovered_ids = {camera["camera_id"] for camera in merged}
-        for camera in previous_cameras:
-            if (
-                isinstance(camera, dict)
-                and (camera_id := camera.get("camera_id")) in indeterminate_ids
-                and camera_id not in discovered_ids
-            ):
-                merged.append(dict(camera))
-                if camera_id in previous_pending_ids:
-                    pending_refresh.append(camera_id)
+    preserved = _preserved_indeterminate_cameras(
+        previous_cameras, indeterminate_ids, {camera["camera_id"] for camera in merged},
+    )
+    merged.extend(preserved)
+    pending_refresh.extend(
+        camera["camera_id"] for camera in preserved if camera["camera_id"] in previous_pending_ids
+    )
     updated = {**data, CONF_CAMERAS: merged}
     if pending_refresh:
         updated["local_refresh_pending"] = pending_refresh
