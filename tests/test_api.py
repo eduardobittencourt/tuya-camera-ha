@@ -300,6 +300,7 @@ async def test_complete_qr_login_returns_full_session_and_cameras():
 async def test_complete_qr_login_classifies_pending_expired_and_error_responses(response, expected_error):
     client = SimpleNamespace(profile=None, device_id="", _mobile_call=AsyncMock(return_value=response))
     challenge = QrLoginChallenge("tuya_smart", "https://a1.tuyaus.com/api.json", "dev", "AZtok")
+    api = TuyaCameraApi(None)
     with patch("custom_components.tuya_camera.api.TuyaPasswordClient.for_application", return_value=client), \
          pytest.raises(expected_error):
-        await TuyaCameraApi(None).async_complete_qr_login(challenge)
+        await api.async_complete_qr_login(challenge)

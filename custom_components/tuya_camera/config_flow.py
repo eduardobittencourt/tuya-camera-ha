@@ -229,6 +229,42 @@ class TuyaCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             step_id="qr", data_schema=_qr_setup_schema(user_input), errors=errors,
         )
 
+    def _reauth_result(self, entry, login: LoginResult) -> tuple[dict | None, str | None]:
+        data, err_key = self._build_reauth_data(entry, login)
+        if err_key == "wrong_account":
+            return self.async_abort(reason="wrong_account"), None
+        if err_key is not None:
+            return None, err_key
+        return self.async_update_reload_and_abort(entry, data=data), None
+
+    async def _async_refresh_expired_qr(self, challenge: QrLoginChallenge) -> tuple[QrLoginChallenge, str]:
+        try:
+            refreshed = await self._start_qr(
+                challenge.application, challenge.endpoint, device_id=challenge.device_id,
+            )
+        except Exception as refresh_err:  # noqa: BLE001 - UI boundary preserves secrets
+            return challenge, _flow_error(refresh_err)
+        self._qr_challenge = refreshed
+        return refreshed, "qr_expired"
+
+    async def _async_complete_qr_submission(
+        self, challenge: QrLoginChallenge, entry,
+    ) -> tuple[dict | None, QrLoginChallenge, str | None]:
+        country_code = entry.data.get(CONF_COUNTRY_CODE, "") if entry is not None else ""
+        try:
+            login = await self._complete_qr(challenge, country_code=country_code)
+        except QrLoginExpiredError:
+            refreshed, err_key = await self._async_refresh_expired_qr(challenge)
+            return None, refreshed, err_key
+        except Exception as err:  # noqa: BLE001 - UI boundary preserves secrets
+            return None, challenge, _flow_error(err)
+        if entry is not None:
+            result, err_key = self._reauth_result(entry, login)
+            return result, challenge, err_key
+        if error := self._validate(login):
+            return None, challenge, error
+        return await self._finish_new_entry(login), challenge, None
+
     async def async_step_qr_scan(self, user_input=None):
         challenge = self._qr_challenge
         if challenge is None:
@@ -239,33 +275,11 @@ class TuyaCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_abort(reason="incomplete_session")
         errors = {}
         if user_input is not None:
-            country_code = entry.data.get(CONF_COUNTRY_CODE, "") if entry is not None else ""
-            try:
-                login = await self._complete_qr(challenge, country_code=country_code)
-            except QrLoginExpiredError:
-                try:
-                    challenge = await self._start_qr(
-                        challenge.application, challenge.endpoint, device_id=challenge.device_id,
-                    )
-                    self._qr_challenge = challenge
-                    errors["base"] = "qr_expired"
-                except Exception as refresh_err:  # noqa: BLE001 - UI boundary preserves secrets
-                    errors["base"] = _flow_error(refresh_err)
-            except Exception as err:  # noqa: BLE001 - UI boundary preserves secrets
-                errors["base"] = _flow_error(err)
-            else:
-                if entry is not None:
-                    data, err_key = self._build_reauth_data(entry, login)
-                    if err_key == "wrong_account":
-                        return self.async_abort(reason="wrong_account")
-                    if err_key is not None:
-                        errors["base"] = err_key
-                    else:
-                        return self.async_update_reload_and_abort(entry, data=data)
-                elif error := self._validate(login):
-                    errors["base"] = error
-                else:
-                    return await self._finish_new_entry(login)
+            result, challenge, err_key = await self._async_complete_qr_submission(challenge, entry)
+            if result is not None:
+                return result
+            if err_key is not None:
+                errors["base"] = err_key
         return self.async_show_form(
             step_id="qr_scan", data_schema=_qr_scan_schema(challenge.qr_data), errors=errors,
         )
@@ -327,13 +341,10 @@ class TuyaCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             except Exception as err:  # noqa: BLE001 - UI boundary preserves secrets
                 errors["base"] = _flow_error(err)
             else:
-                data, err_key = self._build_reauth_data(entry, login)
-                if err_key == "wrong_account":
-                    return self.async_abort(reason="wrong_account")
-                if err_key is not None:
-                    errors["base"] = err_key
-                else:
-                    return self.async_update_reload_and_abort(entry, data=data)
+                result, err_key = self._reauth_result(entry, login)
+                if result is not None:
+                    return result
+                errors["base"] = err_key
         return self.async_show_form(
             step_id="reauth_password", data_schema=_credentials_schema(entry.data), errors=errors,
         )
