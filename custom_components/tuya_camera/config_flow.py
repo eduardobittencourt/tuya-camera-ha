@@ -124,7 +124,10 @@ def entry_data(login: LoginResult) -> dict:
 
 
 def _merge_previous_cameras(
-    data: dict, previous_cameras: list[dict], indeterminate_ids: frozenset[str],
+    data: dict,
+    previous_cameras: list[dict],
+    indeterminate_ids: frozenset[str],
+    previous_pending: list[str] | tuple[str, ...] = (),
 ) -> dict:
     """Preserve saved LAN config on transient bootstrap failure and keep indeterminate cameras."""
     previous_by_id = {
@@ -132,6 +135,7 @@ def _merge_previous_cameras(
         for camera in previous_cameras
         if isinstance(camera, dict) and camera.get("camera_id")
     }
+    previous_pending_ids = set(previous_pending)
     merged: list[dict] = []
     pending_refresh: list[str] = []
     for camera in data[CONF_CAMERAS]:
@@ -143,16 +147,17 @@ def _merge_previous_cameras(
             merged.append(camera)
     if indeterminate_ids:
         discovered_ids = {camera["camera_id"] for camera in merged}
-        merged.extend(
-            dict(camera)
-            for camera in previous_cameras
-            if isinstance(camera, dict)
-            and camera.get("camera_id") in indeterminate_ids
-            and camera["camera_id"] not in discovered_ids
-        )
+        for camera in previous_cameras:
+            if (
+                isinstance(camera, dict)
+                and (camera_id := camera.get("camera_id")) in indeterminate_ids
+                and camera_id not in discovered_ids
+            ):
+                merged.append(dict(camera))
+                if camera_id in previous_pending_ids:
+                    pending_refresh.append(camera_id)
     updated = {**data, CONF_CAMERAS: merged}
     if pending_refresh:
-        updated["local_controls_initialized"] = False
         updated["local_refresh_pending"] = pending_refresh
     return updated
 
@@ -217,7 +222,10 @@ class TuyaCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         if not data[CONF_COUNTRY_CODE] and entry.data.get(CONF_COUNTRY_CODE):
             data[CONF_COUNTRY_CODE] = entry.data[CONF_COUNTRY_CODE]
         data = _merge_previous_cameras(
-            data, entry.data.get(CONF_CAMERAS, []), login.indeterminate_device_ids,
+            data,
+            entry.data.get(CONF_CAMERAS, []),
+            login.indeterminate_device_ids,
+            entry.data.get("local_refresh_pending") or (),
         )
         if error := self._validate(login, cameras=data[CONF_CAMERAS]):
             return None, error

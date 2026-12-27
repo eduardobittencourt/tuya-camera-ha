@@ -382,5 +382,36 @@ async def test_reauth_preserves_saved_local_config_when_local_bootstrap_returns_
     assert result["reason"] == "reauth_successful"
     assert existing.data["cameras"][0]["local"] == {"local_key": "keep-saved-key12", "mac": "aa:bb", "schema": []}
     assert existing.data["cameras"][1]["local"] == {"local_key": "new-key-12345678", "mac": "cc:dd", "schema": []}
-    assert existing.data["local_controls_initialized"] is False
+    assert existing.data["local_controls_initialized"] is True
     assert existing.data["local_refresh_pending"] == ["one"]
+
+
+async def test_reauth_preserves_pending_refresh_ids_for_indeterminate_cameras(hass):
+    existing_data = {**entry_data(LOGIN), "local_refresh_pending": ["two", "removed"]}
+    existing_data["cameras"][1]["local"] = {"local_key": "keep-saved-key12", "mac": "cc:dd", "schema": []}
+    existing = MockConfigEntry(domain=DOMAIN, version=2, unique_id="tuya_smart_account", data=existing_data)
+    existing.add_to_hass(hass)
+
+    # Camera "one" refreshed cleanly, camera "two" was indeterminate (must stay pending), "removed" is gone.
+    partial = replace(
+        LOGIN,
+        cameras=(
+            CameraInfo("one", "Kitchen", local_config={"local_key": "new-key-12345678", "mac": "aa:bb", "schema": []}),
+        ),
+        indeterminate_device_ids=frozenset({"two"}),
+    )
+    with patch("custom_components.tuya_camera.config_flow.TuyaCameraApi.async_start_qr_login",
+               return_value=QR_CHALLENGE), \
+         patch("custom_components.tuya_camera.config_flow.TuyaCameraApi.async_complete_qr_login",
+               return_value=partial), \
+         patch.object(hass.config_entries, "async_reload", return_value=True):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": "reconfigure", "entry_id": existing.entry_id},
+        )
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "reauth_qr"})
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert [camera["camera_id"] for camera in existing.data["cameras"]] == ["one", "two"]
+    assert existing.data["local_controls_initialized"] is True
+    assert existing.data["local_refresh_pending"] == ["two"]
