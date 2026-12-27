@@ -1,6 +1,6 @@
 [project]
 name = "tuya-camera-ha"
-version = "0.5.1"
+version = "0.6.0"
 description = "Python Tuya camera integration for Home Assistant"
 requires-python = ">=3.14"
 
