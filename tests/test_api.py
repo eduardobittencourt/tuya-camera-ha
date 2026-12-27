@@ -1,8 +1,21 @@
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
-from custom_components.tuya_camera.api import CameraInfo, TuyaCameraApi
+import pytest
+
+from custom_components.tuya_camera.api import (
+    CameraInfo,
+    QrLoginChallenge,
+    QrLoginExpiredError,
+    QrLoginPendingError,
+    TuyaCameraApi,
+)
+from custom_components.tuya_camera.vendor.tuya_mobile.errors import (
+    TuyaMobileApiError,
+    TuyaMobileProfileExpired,
+)
 
 
 class FakeClient:
@@ -166,3 +179,127 @@ async def test_media_provisioning_ignores_invalid_audio_metadata():
         cameras = await TuyaCameraApi(None).async_prepare_local_media(data)
     assert cameras[0]["local"]["media_password"] == "test-media"
     assert "audio_codec" not in cameras[0]["local"]
+
+
+def test_qr_challenge_hides_secrets_from_repr_and_formats_uri():
+    challenge = QrLoginChallenge(
+        application="tuya_smart",
+        endpoint="https://a1.tuyaus.com/api.json",
+        device_id="secret-device-id",
+        token="AZsecretToken",
+    )
+    assert challenge.qr_data == "tuyaSmart--qrLogin?token=AZsecretToken"
+    rendered = repr(challenge)
+    assert "AZsecretToken" not in rendered
+    assert "secret-device-id" not in rendered
+
+
+async def test_start_qr_login_returns_challenge_and_preserves_device_id():
+    client = SimpleNamespace(profile=None, device_id="", _mobile_call=AsyncMock(return_value={
+        "success": True, "result": "AZ1798token_ok-1",
+    }))
+    api = TuyaCameraApi(None)
+    with patch("custom_components.tuya_camera.api.TuyaPasswordClient.for_application", return_value=client):
+        generated = await api.async_start_qr_login("tuya_smart", endpoint="https://a1.tuyaus.com/api.json")
+        preserved = await api.async_start_qr_login(
+            "smart_life", endpoint="https://a1.tuyaeu.com/api.json", device_id="existing-device-id",
+        )
+    assert generated.token == "AZ1798token_ok-1"
+    assert len(generated.device_id) == 44
+    assert preserved.device_id == "existing-device-id"
+    assert preserved.application == "smart_life"
+    assert preserved.endpoint == "https://a1.tuyaeu.com/api.json"
+
+
+async def test_start_qr_login_rejects_business_errors_and_invalid_tokens():
+    api = TuyaCameraApi(None)
+    client = SimpleNamespace(profile=None, device_id="", _mobile_call=AsyncMock(return_value={
+        "success": False, "errorCode": "SIGN_INVALID", "errorMsg": "bad sign",
+    }))
+    with patch("custom_components.tuya_camera.api.TuyaPasswordClient.for_application", return_value=client), \
+         pytest.raises(TuyaMobileProfileExpired):
+        await api.async_start_qr_login("tuya_smart", endpoint="https://a1.tuyaus.com/api.json")
+
+    bad_token_client = SimpleNamespace(profile=None, device_id="", _mobile_call=AsyncMock(return_value={
+        "success": True, "result": "bad token with spaces!",
+    }))
+    with patch("custom_components.tuya_camera.api.TuyaPasswordClient.for_application", return_value=bad_token_client), \
+         pytest.raises(TuyaMobileApiError):
+        await api.async_start_qr_login("tuya_smart", endpoint="https://a1.tuyaus.com/api.json")
+
+
+async def test_complete_qr_login_returns_full_session_and_cameras():
+    class QrClient(FakeClient):
+        profile = None
+        device_id = ""
+        sid = ecode = uid = None
+        login_result = None
+        mobile_url = ""
+
+        @staticmethod
+        def _endpoint_from_login(result):
+            url = (result.get("domain") or {}).get("mobileApiUrl")
+            return url.rstrip("/") + "/api.json" if url else None
+
+        async def _mobile_call(self, action, version, payload):
+            assert action == "thing.m.user.qr.token.user.get"
+            assert version == "1.0"
+            assert payload == {"token": "AZok"}
+            return {
+                "success": True,
+                "result": {
+                    "sid": "qr-sid",
+                    "ecode": "qr-ecode",
+                    "uid": "qr-uid",
+                    "partnerIdentity": "qr-partner",
+                    "email": "user@example.invalid",
+                    "phoneCode": "55",
+                    "timezoneId": "America/Sao_Paulo",
+                    "domain": {"mobileApiUrl": "https://a1.tuyaus.com"},
+                },
+            }
+
+        async def _call(self, action, payload, version=None):
+            if action == "smartlife.m.user.info.get":
+                return {"result": {"partnerIdentity": "qr-partner"}}
+            return await super()._call(action, payload, version=version)
+
+    challenge = QrLoginChallenge(
+        application="tuya_smart",
+        endpoint="https://a1.tuyaus.com/api.json",
+        device_id="device-44",
+        token="AZok",
+    )
+    api = TuyaCameraApi(None)
+    with patch("custom_components.tuya_camera.api.TuyaPasswordClient.for_application", return_value=QrClient()), \
+         patch.object(api, "async_local_config", AsyncMock(return_value=None)):
+        result = await api.async_complete_qr_login(challenge)
+    assert result.sid == "qr-sid"
+    assert result.ecode == "qr-ecode"
+    assert result.uid == "qr-uid"
+    assert result.partner_identity == "qr-partner"
+    assert result.username == "user@example.invalid"
+    assert result.country_code == "55"
+    assert result.phone_device_id == "device-44"
+    assert result.api_host == "a1.tuyaus.com"
+    assert result.timezone == "America/Sao_Paulo"
+    assert [camera.device_id for camera in result.cameras] == ["camera-2", "camera-1"]
+
+
+@pytest.mark.parametrize(
+    ("response", "expected_error"),
+    [
+        ({"success": True, "result": True}, QrLoginPendingError),
+        ({"success": False, "errorCode": "WAIT_SCAN", "errorMsg": "pending"}, QrLoginPendingError),
+        ({"success": False, "errorCode": "USER_QR_LOGIN_TOKEN_EXPIRE", "errorMsg": "expired"}, QrLoginExpiredError),
+        ({"success": False, "errorCode": "ILLEGAL_PARAM_ERROR", "errorMsg": "invalid"}, QrLoginExpiredError),
+        ({"success": False, "errorCode": "SIGN_INVALID", "errorMsg": "bad sign"}, TuyaMobileProfileExpired),
+        ("unexpected", TuyaMobileApiError),
+    ],
+)
+async def test_complete_qr_login_classifies_pending_expired_and_error_responses(response, expected_error):
+    client = SimpleNamespace(profile=None, device_id="", _mobile_call=AsyncMock(return_value=response))
+    challenge = QrLoginChallenge("tuya_smart", "https://a1.tuyaus.com/api.json", "dev", "AZtok")
+    with patch("custom_components.tuya_camera.api.TuyaPasswordClient.for_application", return_value=client), \
+         pytest.raises(expected_error):
+        await TuyaCameraApi(None).async_complete_qr_login(challenge)

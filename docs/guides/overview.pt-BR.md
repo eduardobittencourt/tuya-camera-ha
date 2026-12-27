@@ -40,9 +40,11 @@ Consulte [instalação](installation.md) para o procedimento manual e
 
 ## Configuração
 
-Escolha Tuya Smart ou Smart Life e informe a conta, senha e código de país usados
-no aplicativo (`55` para o Brasil). Abra uma câmera e ative o som no player.
-Use **Reconfigurar** para atualizar a lista de câmeras ou entrar novamente.
+Entre com **QR Code** (recomendado) escolhendo **Tuya Smart** ou **Smart Life**
+e a região da conta, escaneando o código no aplicativo (**Eu → ícone de scanner**),
+ou use a opção com e-mail/telefone, senha e código de país (`55` para o Brasil).
+Abra uma câmera e ative o som no player. Use **Reconfigurar** para atualizar a
+lista de câmeras ou entrar novamente.
 
 ## Compatibilidade e limitações
 

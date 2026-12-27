@@ -682,6 +682,9 @@ async def test_reconfigure_with_failed_probe_does_not_prune_existing_camera_devi
             result = await hass.config_entries.flow.async_init(
                 DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id},
             )
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"], {"next_step_id": "reauth_password"},
+            )
             await hass.config_entries.flow.async_configure(result["flow_id"], INPUT)
             await hass.async_block_till_done()
 

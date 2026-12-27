@@ -4,10 +4,13 @@
 
 ## Account setup
 
-Choose **Tuya Smart** or **Smart Life** and enter the account, password and
-country calling code used in that app (`55` for Brazil). The two apps use
-separate account namespaces. OEM-branded app accounts are not supported by
-this login flow. The integration discovers cameras associated with the account.
+Choose **Sign in with QR code (recommended)** to select **Tuya Smart** or
+**Smart Life** and your account region, scan the displayed QR code in the mobile
+app (**Me → scan icon**), approve the login and submit. You can also sign in
+with your account email/phone, password and country calling code (`55` for
+Brazil). The two apps use separate account namespaces. OEM-branded app accounts
+are not supported by this login flow. The integration discovers cameras
+associated with the account.
 
 Open a camera and enable audio in the HA player. Initial wake-up and playback
 can take several seconds. Discovery alone does not establish media compatibility.

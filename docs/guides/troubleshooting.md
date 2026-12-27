@@ -20,14 +20,18 @@ See [dependency details](../reference/architecture.md#dependencies-and-compatibi
 
 ## Login fails or finds no cameras
 
-Choose the same app and country calling code used by the mobile account. Confirm
-the account can see the camera in that app. Tuya Smart and Smart Life are
-separate app namespaces; OEM-branded apps are not supported by this login flow.
+Choose the same app and region (or country calling code) used by the mobile
+account. Confirm the account can see the camera in that app. Tuya Smart and
+Smart Life are separate app namespaces; OEM-branded apps are not supported by
+this login flow.
 
-Account lock, expired public app profiles, MFA and captcha can block login.
-Completing a challenge in the mobile app does not guarantee that this integration
-will be accepted. Avoid repeated login attempts on a locked/challenged account.
-Use Reconfigure to refresh the camera list with the existing account.
+For QR code login, approve the prompt in the mobile app before clicking Submit.
+If the QR code expires, submit again to generate a fresh code. For password
+login, account lock, expired public app profiles, MFA and captcha can block
+login. Completing a challenge in the mobile app does not guarantee that this
+integration will be accepted. Avoid repeated login attempts on a
+locked/challenged account. Use Reconfigure to refresh the camera list with the
+existing account.
 
 ## A discovered camera has no video
 

@@ -4,6 +4,29 @@
     "step": {
       "user": {
         "title": "Conecte sua conta Tuya",
+        "description": "Escolha como entrar na sua conta Tuya Smart ou Smart Life.",
+        "menu_options": {
+          "qr": "Entrar com QR Code (recomendado)",
+          "password": "Entrar com e-mail ou telefone e senha"
+        }
+      },
+      "qr": {
+        "title": "Selecione o aplicativo e a região",
+        "description": "Escolha o aplicativo móvel e a região da conta usada pelas suas câmeras.",
+        "data": {
+          "application": "Aplicativo",
+          "region": "Região da conta"
+        }
+      },
+      "qr_scan": {
+        "title": "Escaneie o QR Code",
+        "description": "Abra o aplicativo Tuya Smart ou Smart Life, acesse Eu, toque no ícone de scanner no canto superior direito, escaneie este QR Code e confirme o login. Clique em Enviar após aprovar no celular.",
+        "data": {
+          "qr_code": "QR Code"
+        }
+      },
+      "password": {
+        "title": "Entrar com senha",
         "description": "Use a mesma conta, aplicativo e código telefônico do país usados no app. A senha serve apenas para o login e não é armazenada.",
         "data": {
           "username": "E-mail ou telefone",
@@ -14,7 +37,15 @@
       },
       "reauth_confirm": {
         "title": "Reconecte sua conta Tuya",
-        "description": "A sessão Tuya atual expirou. Informe a senha para emitir uma nova sessão; a senha não será armazenada.",
+        "description": "Escolha como reconectar sua conta Tuya Smart ou Smart Life.",
+        "menu_options": {
+          "reauth_qr": "Reconectar com QR Code (recomendado)",
+          "reauth_password": "Reconectar com senha"
+        }
+      },
+      "reauth_password": {
+        "title": "Reconectar com senha",
+        "description": "Informe a senha da conta para emitir uma nova sessão; a senha não será armazenada.",
         "data": {
           "username": "E-mail ou telefone",
           "password": "Senha",
@@ -24,6 +55,8 @@
       }
     },
     "error": {
+      "qr_not_approved": "Escaneie e aprove o QR Code no aplicativo antes de enviar",
+      "qr_expired": "O QR Code expirou. Escaneie o novo QR Code e aprove no aplicativo",
       "invalid_auth": "Usuário ou senha inválidos",
       "account_locked": "A conta Tuya está temporariamente bloqueada",
       "captcha_required": "A Tuya exige captcha; conclua-o primeiro no aplicativo",
@@ -39,7 +72,21 @@
       "wrong_account": "As credenciais pertencem a outra conta Tuya",
       "reauth_successful": "A conta Tuya foi reconectada",
       "incomplete_session": "A sessão Tuya está incompleta",
-      "reconfigure_successful": "A conta Tuya foi reconectada"
+      "reconfigure_successful": "A conta Tuya foi reconectada",
+      "cannot_connect": "Não foi possível conectar à Tuya",
+      "profile_expired": "O perfil do aplicativo móvel não é mais aceito",
+      "unknown": "Erro inesperado"
+    }
+  },
+  "selector": {
+    "region": {
+      "options": {
+        "americas": "Américas (Brasil, EUA, Canadá, América Latina)",
+        "europe": "Europa",
+        "asia_pacific": "Ásia-Pacífico",
+        "india": "Índia",
+        "china": "China"
+      }
     }
   },
   "entity": {

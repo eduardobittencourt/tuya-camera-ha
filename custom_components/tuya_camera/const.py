@@ -4,6 +4,7 @@ DOMAIN = "tuya_camera"
 
 CONF_APPLICATION = "application"
 CONF_COUNTRY_CODE = "country_code"
+CONF_REGION = "region"
 CONF_SID = "sid"
 CONF_ECODE = "ecode"
 CONF_UID = "uid"
@@ -16,6 +17,7 @@ CONF_PRODUCT_ID = "product_id"
 
 DEFAULT_APPLICATION = "tuya_smart"
 DEFAULT_COUNTRY_CODE = "55"
+DEFAULT_REGION = "americas"
 
 CONF_CAMERAS = "cameras"
 CONF_TIMEZONE = "timezone"
