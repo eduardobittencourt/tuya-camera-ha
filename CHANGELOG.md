@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.6.0 — QR code login and stale device cleanup
+
+- Add QR code sign-in and reconnection for Tuya Smart and Smart Life accounts,
+  matching the scan-to-approve mobile flow while retaining email/phone and
+  password login as an alternative.
+- Reauthentication and reconfiguration via QR code reuse the saved
+  application, known regional host and installation ID without asking for them
+  again, keep the displayed code on premature submission and refresh expired
+  codes automatically.
+- Automatically prune stale camera devices from Home Assistant's device
+  registry after removing or re-pairing a camera in the Tuya app, and enable
+  manual removal of stale camera devices from the device page.
+- Preserve previously configured cameras whose capability probe fails
+  transiently during reconfiguration, and retain saved LAN credentials across
+  transient local bootstrap or media provisioning failures until refreshed.
+
+Existing installations can update in place. Account entries, device identities
+and entity IDs are preserved.
+
 ## 0.5.1 — WebRTC audio and startup
 
 - Restore direct WebRTC playback with sound on persistent LAN cameras that
