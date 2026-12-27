@@ -68,9 +68,21 @@ class RuntimeData:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if not entry.data.get("local_controls_initialized"):
-        cameras = await TuyaCameraApi(async_get_clientsession(hass)).async_prepare_local_controls(entry.data)
-        hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_CAMERAS: cameras,
-                                                          "local_controls_initialized": True})
+        cameras, pending_refresh = await TuyaCameraApi(
+            async_get_clientsession(hass)
+        ).async_prepare_local_controls(entry.data)
+        updated = {
+            **entry.data,
+            CONF_CAMERAS: cameras,
+            "local_controls_initialized": not pending_refresh,
+        }
+        if pending_refresh:
+            updated["local_refresh_pending"] = pending_refresh
+        else:
+            updated.pop("local_refresh_pending", None)
+        if any(camera.get("local") and not camera["local"].get("media_password") for camera in cameras):
+            updated["local_media_initialized"] = False
+        hass.config_entries.async_update_entry(entry, data=updated)
     if not entry.data.get("local_media_initialized"):
         cameras = await TuyaCameraApi(async_get_clientsession(hass)).async_prepare_local_media(entry.data)
         hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_CAMERAS: cameras,

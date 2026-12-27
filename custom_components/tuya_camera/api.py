@@ -340,21 +340,32 @@ class TuyaCameraApi:
         except (RuntimeError, ValueError, TypeError, AttributeError, aiohttp.ClientError, TimeoutError):
             return None
 
-    async def async_prepare_local_controls(self, data: dict) -> list[dict]:
-        """One-time provisioning for entries created before LAN support."""
+    async def async_prepare_local_controls(self, data: dict) -> tuple[list[dict], list[str]]:
+        """Provision or retry LAN credentials; return cameras and any still-pending IDs."""
         client = TuyaPasswordClient.for_application(
             TuyaMobileApp(data["application"]), self._session, username=data["username"],
             endpoint=f"https://{data['api_host']}/api.json",
         )
         client.sid, client.ecode, client.uid = data["sid"], data["ecode"], data["uid"]
         client.device_id = data["phone_device_id"]
+        pending_ids = set(data.get("local_refresh_pending") or ())
         cameras = []
+        still_pending = []
         for camera in data["cameras"]:
+            camera_id = camera["camera_id"]
+            if pending_ids and camera_id not in pending_ids:
+                cameras.append(camera)
+                continue
             local = await self.async_local_config(
-                client, CameraInfo(camera["camera_id"], camera["camera_name"], camera.get("product_id", "")),
+                client, CameraInfo(camera_id, camera["camera_name"], camera.get("product_id", "")),
             )
-            cameras.append({**camera, **({"local": local} if local else {})})
-        return cameras
+            if local:
+                cameras.append({**camera, "local": local})
+            else:
+                cameras.append(camera)
+                if camera_id in pending_ids:
+                    still_pending.append(camera_id)
+        return cameras, still_pending
 
     async def async_prepare_local_media(self, data: dict) -> list[dict]:
         """Provision media credentials once; never use cloud signaling here."""

@@ -695,3 +695,70 @@ async def test_reconfigure_with_failed_probe_does_not_prune_existing_camera_devi
         assert kept_doorbell.name_by_user == "Front Door"
         assert await hass.config_entries.async_unload(entry.entry_id)
         await hass.async_block_till_done()
+
+
+async def test_pending_local_refresh_retries_across_reloads_until_it_succeeds(hass, socket_enabled):
+    from .test_config_flow import LOGIN
+
+    data = {
+        **entry_data(LOGIN),
+        "local_controls_initialized": False,
+        "local_media_initialized": True,
+        "local_refresh_pending": ["one"],
+    }
+    data["cameras"][0]["local"] = {"local_key": "a" * 16, "mac": "aa:bb", "schema": []}
+    data["cameras"][1]["local"] = {"local_key": "b" * 16, "mac": "cc:dd", "schema": []}
+    entry = MockConfigEntry(domain=DOMAIN, version=2, unique_id="tuya_smart_account", data=data)
+    entry.add_to_hass(hass)
+
+    def make_bridge(cameras):
+        bridge = AsyncMock()
+        bridge.ready = True
+        bridge.auth_required = False
+        bridge.camera_status = {}
+        bridge.sources = {item["camera_id"]: {"hevc": False} for item in cameras}
+        bridge.source_url.side_effect = lambda cid: f"rtsp://127.0.0.1:1234/{cid}"
+        return bridge
+
+    rotated = {"local_key": "c" * 16, "mac": "aa:bb", "schema": []}
+
+    async def fake_prepare_media(entry_payload):
+        return [
+            {**cam, "local": {**cam["local"], "media_password": "test-media-password"}}
+            if cam.get("local") and not cam["local"].get("media_password")
+            else cam
+            for cam in entry_payload["cameras"]
+        ]
+
+    with patch.object(FFmpegManager, "async_get_version", return_value=("7.0.2", 7)), \
+         patch("custom_components.tuya_camera.MediaRuntime", side_effect=lambda _s, d, *_a: make_bridge(d["cameras"])), \
+         patch("custom_components.tuya_camera.discover", return_value=None), \
+         patch("custom_components.tuya_camera.lan.LocalCamera.start", AsyncMock()), \
+         patch("custom_components.tuya_camera.api.TuyaCameraApi.async_local_config",
+               AsyncMock(side_effect=[None, rotated])) as fetch_local, \
+         patch("custom_components.tuya_camera.api.TuyaCameraApi.async_prepare_local_media",
+               side_effect=fake_prepare_media) as fetch_media:
+        assert await async_setup_component(hass, "ffmpeg", {})
+
+        # First setup: refresh fails transiently; keep saved local config and leave refresh pending.
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.data["cameras"][0]["local"]["local_key"] == "a" * 16
+        assert entry.data["cameras"][1]["local"]["local_key"] == "b" * 16
+        assert entry.data["local_controls_initialized"] is False
+        assert entry.data["local_refresh_pending"] == ["one"]
+        assert fetch_local.await_count == 1
+
+        # Second setup (reload): retry succeeds with rotated key and refreshes media_password.
+        assert await hass.config_entries.async_reload(entry.entry_id)
+        await hass.async_block_till_done()
+        assert entry.data["cameras"][0]["local"]["local_key"] == "c" * 16
+        assert entry.data["cameras"][0]["local"]["media_password"] == "test-media-password"
+        assert entry.data["cameras"][1]["local"]["local_key"] == "b" * 16
+        assert entry.data["local_controls_initialized"] is True
+        assert "local_refresh_pending" not in entry.data
+        assert fetch_local.await_count == 2
+        assert fetch_media.await_count >= 1
+
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()

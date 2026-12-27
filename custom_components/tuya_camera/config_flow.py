@@ -133,12 +133,12 @@ def _merge_previous_cameras(
         if isinstance(camera, dict) and camera.get("camera_id")
     }
     merged: list[dict] = []
-    needs_local_refresh = False
+    pending_refresh: list[str] = []
     for camera in data[CONF_CAMERAS]:
         previous = previous_by_id.get(camera["camera_id"])
         if "local" not in camera and previous and isinstance(previous.get("local"), dict):
             merged.append({**camera, "local": dict(previous["local"])})
-            needs_local_refresh = True
+            pending_refresh.append(camera["camera_id"])
         else:
             merged.append(camera)
     if indeterminate_ids:
@@ -151,8 +151,9 @@ def _merge_previous_cameras(
             and camera["camera_id"] not in discovered_ids
         )
     updated = {**data, CONF_CAMERAS: merged}
-    if needs_local_refresh:
+    if pending_refresh:
         updated["local_controls_initialized"] = False
+        updated["local_refresh_pending"] = pending_refresh
     return updated
 
 

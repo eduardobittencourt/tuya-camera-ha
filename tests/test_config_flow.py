@@ -383,3 +383,4 @@ async def test_reauth_preserves_saved_local_config_when_local_bootstrap_returns_
     assert existing.data["cameras"][0]["local"] == {"local_key": "keep-saved-key12", "mac": "aa:bb", "schema": []}
     assert existing.data["cameras"][1]["local"] == {"local_key": "new-key-12345678", "mac": "cc:dd", "schema": []}
     assert existing.data["local_controls_initialized"] is False
+    assert existing.data["local_refresh_pending"] == ["one"]
