@@ -6,11 +6,16 @@ import pytest
 from homeassistant.components.ffmpeg import FFmpegManager
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import State
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 from pytest_homeassistant.common import MockConfigEntry, mock_restore_cache_with_extra_data
 
-from custom_components.tuya_camera import async_migrate_entry
+from custom_components.tuya_camera import (
+    _cleanup_stale_devices,
+    async_migrate_entry,
+    async_remove_config_entry_device,
+)
 from custom_components.tuya_camera.config_flow import entry_data
 from custom_components.tuya_camera.const import DOMAIN
 
@@ -532,3 +537,158 @@ def test_battery_percentage_and_restore(maximum, scale, raw, expected):
     sensor.restore_observation(saved)
     assert local.values[code] == raw
     assert sensor.native_value == expected
+
+
+async def test_setup_prunes_stale_devices_after_camera_repair_and_supports_manual_removal(
+    hass, socket_enabled, device_registry, entity_registry,
+):
+    data = entry_data(LOGIN)
+    entry = MockConfigEntry(domain=DOMAIN, version=2, unique_id="tuya_smart_account", data=data)
+    entry.add_to_hass(hass)
+
+    def make_bridge(cameras):
+        bridge = AsyncMock()
+        bridge.ready = True
+        bridge.auth_required = False
+        bridge.camera_status = {}
+        bridge.sources = {item["camera_id"]: {"hevc": False} for item in cameras}
+        bridge.source_url.side_effect = lambda cid: f"rtsp://127.0.0.1:1234/{cid}"
+        return bridge
+
+    bridge_v1 = make_bridge(data["cameras"])
+    with patch.object(FFmpegManager, "async_get_version", return_value=("7.0.2", 7)), \
+         patch("custom_components.tuya_camera.MediaRuntime", return_value=bridge_v1):
+        assert await async_setup_component(hass, "ffmpeg", {})
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        assert entry.supports_remove_device is True
+        old_kitchen = device_registry.async_get_device_by_identifier((DOMAIN, "one"), entry.entry_id)
+        doorbell = device_registry.async_get_device_by_identifier((DOMAIN, "two"), entry.entry_id)
+        assert old_kitchen is not None
+        assert doorbell is not None
+        stale_disabled = entity_registry.async_get_or_create(
+            "binary_sensor", DOMAIN, "one_movement_detect_pic", config_entry=entry, device_id=old_kitchen.id,
+            disabled_by=er.RegistryEntryDisabler.INTEGRATION,
+        )
+        device_registry.async_update_device(doorbell.id, name_by_user="Front Door")
+        # Active devices must not be manually deleted while still configured.
+        assert await async_remove_config_entry_device(hass, entry, old_kitchen) is False
+        assert await async_remove_config_entry_device(hass, entry, doorbell) is False
+
+        # Re-pairing replaces camera "one" with "one_repaired" under the same name.
+        updated_data = {
+            **entry.data,
+            "cameras": [
+                {**entry.data["cameras"][0], "camera_id": "one_repaired"},
+                entry.data["cameras"][1],
+            ],
+        }
+        hass.config_entries.async_update_entry(entry, data=updated_data)
+        # Even before reload, a device absent from entry.data is removable.
+        assert await async_remove_config_entry_device(hass, entry, old_kitchen) is True
+        assert await async_remove_config_entry_device(hass, entry, doorbell) is False
+
+        bridge_v2 = make_bridge(updated_data["cameras"])
+        with patch("custom_components.tuya_camera.MediaRuntime", return_value=bridge_v2):
+            assert await hass.config_entries.async_reload(entry.entry_id)
+            await hass.async_block_till_done()
+
+        assert device_registry.async_get_device_by_identifier((DOMAIN, "one"), entry.entry_id) is None
+        assert entity_registry.async_get_entity_id("camera", DOMAIN, "one_camera") is None
+        assert entity_registry.async_get(stale_disabled.entity_id) is None
+        new_kitchen = device_registry.async_get_device_by_identifier((DOMAIN, "one_repaired"), entry.entry_id)
+        assert new_kitchen is not None
+        kept_doorbell = device_registry.async_get_device_by_identifier((DOMAIN, "two"), entry.entry_id)
+        assert kept_doorbell is not None
+        assert kept_doorbell.name_by_user == "Front Door"
+        assert entity_registry.async_get_entity_id("camera", DOMAIN, "one_repaired_camera") == "camera.kitchen"
+        assert len(dr.async_entries_for_config_entry(device_registry, entry.entry_id)) == 2
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()
+
+
+async def test_remove_config_entry_device_handles_unloaded_entry_and_empty_cameras(hass, device_registry):
+    data = entry_data(LOGIN)
+    entry = MockConfigEntry(domain=DOMAIN, version=2, unique_id="tuya_smart_account", data=data)
+    entry.add_to_hass(hass)
+    stale = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "removed_camera")},
+        name="Old Kitchen",
+    )
+    active = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, "one")},
+        name="Kitchen",
+    )
+    unidentified = device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={("other_domain", "foreign")},
+        name="Unrelated",
+    )
+    assert await async_remove_config_entry_device(hass, entry, stale) is True
+    assert await async_remove_config_entry_device(hass, entry, active) is False
+    assert await async_remove_config_entry_device(hass, entry, unidentified) is True
+
+    # Empty camera list must not wipe devices during automatic cleanup.
+    empty_entry = MockConfigEntry(domain=DOMAIN, version=2, unique_id="tuya_smart_empty", data={"cameras": []})
+    empty_entry.add_to_hass(hass)
+    preserved = device_registry.async_get_or_create(
+        config_entry_id=empty_entry.entry_id,
+        identifiers={(DOMAIN, "still_here")},
+        name="Preserved",
+    )
+    _cleanup_stale_devices(hass, empty_entry)
+    assert device_registry.async_get(preserved.id) is not None
+
+
+async def test_reconfigure_with_failed_probe_does_not_prune_existing_camera_device(
+    hass, socket_enabled, device_registry,
+):
+    from dataclasses import replace
+
+    from .test_config_flow import INPUT
+
+    data = entry_data(LOGIN)
+    entry = MockConfigEntry(domain=DOMAIN, version=2, unique_id="tuya_smart_account", data=data)
+    entry.add_to_hass(hass)
+
+    def make_bridge(cameras):
+        bridge = AsyncMock()
+        bridge.ready = True
+        bridge.auth_required = False
+        bridge.camera_status = {}
+        bridge.sources = {item["camera_id"]: {"hevc": False} for item in cameras}
+        bridge.source_url.side_effect = lambda cid: f"rtsp://127.0.0.1:1234/{cid}"
+        return bridge
+
+    partial_login = replace(
+        LOGIN,
+        cameras=(LOGIN.cameras[0],),
+        indeterminate_device_ids=frozenset({"two"}),
+    )
+    with patch.object(FFmpegManager, "async_get_version", return_value=("7.0.2", 7)), \
+         patch("custom_components.tuya_camera.MediaRuntime", side_effect=lambda _s, d, *_a: make_bridge(d["cameras"])):
+        assert await async_setup_component(hass, "ffmpeg", {})
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+
+        doorbell = device_registry.async_get_device_by_identifier((DOMAIN, "two"), entry.entry_id)
+        assert doorbell is not None
+        device_registry.async_update_device(doorbell.id, name_by_user="Front Door")
+
+        with patch("custom_components.tuya_camera.config_flow.TuyaCameraApi.async_login", return_value=partial_login):
+            result = await hass.config_entries.flow.async_init(
+                DOMAIN, context={"source": "reconfigure", "entry_id": entry.entry_id},
+            )
+            await hass.config_entries.flow.async_configure(result["flow_id"], INPUT)
+            await hass.async_block_till_done()
+
+        kept_kitchen = device_registry.async_get_device_by_identifier((DOMAIN, "one"), entry.entry_id)
+        kept_doorbell = device_registry.async_get_device_by_identifier((DOMAIN, "two"), entry.entry_id)
+        assert kept_kitchen is not None
+        assert kept_doorbell is not None
+        assert kept_doorbell.name_by_user == "Front Door"
+        assert await hass.config_entries.async_unload(entry.entry_id)
+        await hass.async_block_till_done()

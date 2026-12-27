@@ -15,9 +15,13 @@ can take several seconds. Discovery alone does not establish media compatibility
 ## Reconfiguration and authentication
 
 Use **Reconfigure** on the entry to sign in again and refresh the camera list.
-Use the same account and app as the existing entry. Recognized session-expiry
-errors trigger Home Assistant reauthentication. Interactive MFA and captcha
-are not supported.
+Use the same account and app as the existing entry. When a refresh retains at
+least one camera, cameras removed or re-paired in the Tuya app are pruned from
+Home Assistant's device registry when the refreshed entry loads, and any
+remaining stale devices can be deleted from the device page. If no cameras
+remain in the account, **Reconfigure** reports that no cameras were found;
+delete the integration entry instead. Recognized session-expiry errors trigger
+Home Assistant reauthentication. Interactive MFA and captcha are not supported.
 
 ## Entities
 

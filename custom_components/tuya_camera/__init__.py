@@ -13,6 +13,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
@@ -31,6 +32,26 @@ PLATFORMS = [Platform.CAMERA, Platform.SWITCH, Platform.SELECT, Platform.NUMBER,
 
 def status_signal(entry_id: str) -> str:
     return f"{DOMAIN}_{entry_id}_status"
+
+
+def _configured_camera_ids(entry: ConfigEntry) -> set[str]:
+    return {
+        camera["camera_id"]
+        for camera in entry.data.get(CONF_CAMERAS, [])
+        if isinstance(camera, dict) and camera.get("camera_id")
+    }
+
+
+def _cleanup_stale_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove devices for cameras that are no longer configured in this entry."""
+    active_ids = _configured_camera_ids(entry)
+    if not active_ids:
+        return
+    registry = dr.async_get(hass)
+    for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
+        camera_ids = {identifier for domain, identifier in device.identifiers if domain == DOMAIN}
+        if camera_ids and camera_ids.isdisjoint(active_ids):
+            registry.async_remove_device(device.id)
 
 
 @dataclass
@@ -129,6 +150,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             else:
                 local.wake_media = runtime.relays[camera_id].control_session
             await local.start()
+        _cleanup_stale_devices(hass, entry)
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         if not entry.data.get("confirmed_entities_policy"):
             hass.config_entries.async_update_entry(entry, data={**entry.data, "confirmed_entities_policy": 1})
@@ -154,6 +176,15 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await entry.runtime_data.stop()
         return True
     return False
+
+
+async def async_remove_config_entry_device(
+    _hass: HomeAssistant, config_entry: ConfigEntry, device_entry: dr.DeviceEntry,
+) -> bool:
+    """Allow deleting devices for cameras no longer present in the config entry."""
+    active_ids = _configured_camera_ids(config_entry)
+    camera_ids = {identifier for domain, identifier in device_entry.identifiers if domain == DOMAIN}
+    return camera_ids.isdisjoint(active_ids)
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:

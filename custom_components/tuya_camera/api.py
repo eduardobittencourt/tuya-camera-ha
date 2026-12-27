@@ -45,6 +45,7 @@ class LoginResult:
     country_code: str
     cameras: tuple[CameraInfo, ...]
     timezone: str = "UTC"
+    indeterminate_device_ids: frozenset[str] = frozenset()
 
 
 class TuyaCameraApi:
@@ -80,9 +81,11 @@ class TuyaCameraApi:
             ),
             "",
         )
-        cameras = await self._async_discover_devices(client)
+        indeterminate: set[str] = set()
+        cameras = await self._async_discover_devices(client, indeterminate=indeterminate)
         cameras = [CameraInfo(camera.device_id, camera.name, camera.product_id,
                               await self.async_local_config(client, camera)) for camera in cameras]
+        discovered_ids = {camera.device_id for camera in cameras}
         return LoginResult(
             username=username.strip(),
             sid=mobile_session.sid,
@@ -96,9 +99,12 @@ class TuyaCameraApi:
             country_code=country_code,
             cameras=tuple(cameras),
             timezone=next((str(item.get("timezoneId") or item.get("timezone")) for item in _walk([login_data, user_info]) if item.get("timezoneId") or item.get("timezone")), "UTC"),
+            indeterminate_device_ids=frozenset(indeterminate - discovered_ids),
         )
 
-    async def _async_discover_devices(self, client) -> list[CameraInfo]:
+    async def _async_discover_devices(
+        self, client, indeterminate: set[str] | None = None,
+    ) -> list[CameraInfo]:
         homes = await client._call("m.life.home.space.list", {})
         gids = {
             str(item.get("gid") or item.get("groupId") or item.get("homeId"))
@@ -116,26 +122,33 @@ class TuyaCameraApi:
                 name = item.get("name") or item.get("deviceName")
                 if not device_id or not name:
                     continue
+                device_id = str(device_id)
                 if category:
                     if category not in CAMERA_CATEGORIES:
                         continue
-                elif not await self._async_supports_webrtc(client, str(device_id)):
-                    continue
-                devices[str(device_id)] = CameraInfo(
-                    device_id=str(device_id),
+                else:
+                    supported = await self._async_probe_webrtc(client, device_id)
+                    if supported is None:
+                        if indeterminate is not None:
+                            indeterminate.add(device_id)
+                        continue
+                    if not supported:
+                        continue
+                devices[device_id] = CameraInfo(
+                    device_id=device_id,
                     name=str(name),
                     product_id=str(item.get("productId") or item.get("productKey") or ""),
                 )
         return sorted(devices.values(), key=lambda item: item.name.casefold())
 
-    async def _async_supports_webrtc(self, client, device_id: str) -> bool:
+    async def _async_probe_webrtc(self, client, device_id: str) -> bool | None:
         """Probe RTC capability when the device-list response omits category."""
         try:
             response = await client._call(
                 "smartlife.m.rtc.config.get", {"devId": device_id}
             )
-        except RuntimeError:
-            return False
+        except (RuntimeError, aiohttp.ClientError, TimeoutError):
+            return None
         if not isinstance(response, dict):
             return False
         if response.get("success") is True and isinstance(response.get("result"), dict):

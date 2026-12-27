@@ -44,6 +44,50 @@ def test_discovery_returns_only_camera_categories():
     ]
 
 
+async def test_discovery_records_indeterminate_devices_when_rtc_probe_fails():
+    class FlakyClient(FakeClient):
+        async def _call(self, action, payload, version=None):
+            if action == "smartlife.m.rtc.config.get" and payload["devId"] == "camera-2":
+                raise RuntimeError("transient-rtc-error")
+            return await super()._call(action, payload, version=version)
+
+    api = TuyaCameraApi(None)
+    indeterminate: set[str] = set()
+    cameras = await api._async_discover_devices(FlakyClient(), indeterminate=indeterminate)
+    assert [(camera.device_id, camera.name) for camera in cameras] == [("camera-1", "Kitchen")]
+    assert indeterminate == {"camera-2"}
+    # Calling without the optional collector still skips the failed probe cleanly.
+    assert [(c.device_id, c.name) for c in await api._async_discover_devices(FlakyClient())] == [
+        ("camera-1", "Kitchen"),
+    ]
+
+
+async def test_login_propagates_indeterminate_device_ids():
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    class LoginClient(FakeClient):
+        def __init__(self):
+            self.login_result = {"partnerIdentity": "partner", "timezoneId": "America/Sao_Paulo"}
+
+        async def login_with_password(self, _password, _country_code):
+            return SimpleNamespace(sid="sid", ecode="ecode", uid="uid", endpoint="https://a1.tuyaus.com/api.json")
+
+        async def _call(self, action, payload, version=None):
+            if action == "smartlife.m.user.info.get":
+                return {}
+            if action == "smartlife.m.rtc.config.get" and payload["devId"] == "camera-2":
+                raise RuntimeError("transient-rtc-error")
+            return await super()._call(action, payload, version=version)
+
+    api = TuyaCameraApi(None)
+    with patch("custom_components.tuya_camera.api.TuyaPasswordClient.for_application", return_value=LoginClient()), \
+         patch.object(api, "async_local_config", AsyncMock(return_value=None)):
+        result = await api.async_login("user@example.invalid", "secret", "55", "tuya_smart")
+    assert [camera.device_id for camera in result.cameras] == ["camera-1"]
+    assert result.indeterminate_device_ids == frozenset({"camera-2"})
+
+
 async def test_lan_bootstrap_uses_exact_device_and_product_without_cloud_states():
     client = AsyncMock()
     client._call.side_effect = [
