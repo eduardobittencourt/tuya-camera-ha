@@ -9,9 +9,9 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from .region import endpoint_for_country_code
+from .region import endpoint_for_api_host, endpoint_for_country_code
 from .vendor.tuya_mobile import TuyaMobileApp, TuyaPasswordClient, get_mobile_app_profile
-from .vendor.tuya_mobile.errors import TuyaMobileApiError
+from .vendor.tuya_mobile.errors import TuyaMobileApiError, TuyaMobileTransportError
 from .vendor.tuya_mobile.password_client import _business_error, _required_login
 
 CAMERA_CATEGORIES = {"sp", "dghsxj"}
@@ -181,7 +181,12 @@ class TuyaCameraApi:
         if error := _qr_error(response, client.profile):
             raise error
         login = _required_login(response, "qr login", profile=client.profile)
-        endpoint = client._endpoint_from_login(login) or challenge.endpoint
+        endpoint = challenge.endpoint
+        if returned := client._endpoint_from_login(login):
+            canonical = endpoint_for_api_host(urlsplit(returned).hostname or "")
+            if canonical is None:
+                raise TuyaMobileApiError("Tuya mobile qr login returned an untrusted API host")
+            endpoint = canonical
         client.sid = str(login["sid"])
         client.ecode = str(login["ecode"])
         client.uid = str(login["uid"])
@@ -214,7 +219,12 @@ class TuyaCameraApi:
         country_code: str,
         phone_device_id: str,
     ) -> LoginResult:
-        user_info = await client._call("smartlife.m.user.info.get", {})
+        try:
+            user_info = await client._call("smartlife.m.user.info.get", {})
+            indeterminate: set[str] = set()
+            cameras = await self._async_discover_devices(client, indeterminate=indeterminate)
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise TuyaMobileTransportError("Tuya mobile discovery request failed") from err
         login_data = getattr(client, "login_result", None) or {}
         partner = next(
             (
@@ -224,8 +234,6 @@ class TuyaCameraApi:
             ),
             "",
         )
-        indeterminate: set[str] = set()
-        cameras = await self._async_discover_devices(client, indeterminate=indeterminate)
         cameras = [CameraInfo(camera.device_id, camera.name, camera.product_id,
                               await self.async_local_config(client, camera)) for camera in cameras]
         discovered_ids = {camera.device_id for camera in cameras}

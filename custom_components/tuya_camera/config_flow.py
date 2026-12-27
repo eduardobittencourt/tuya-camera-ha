@@ -123,23 +123,37 @@ def entry_data(login: LoginResult) -> dict:
     }
 
 
-def _merge_indeterminate_cameras(
+def _merge_previous_cameras(
     data: dict, previous_cameras: list[dict], indeterminate_ids: frozenset[str],
 ) -> dict:
-    """Keep previously configured cameras whose RTC capability probe failed."""
-    if not indeterminate_ids:
-        return data
-    discovered_ids = {camera["camera_id"] for camera in data[CONF_CAMERAS]}
-    preserved = [
-        dict(camera)
+    """Preserve saved LAN config on transient bootstrap failure and keep indeterminate cameras."""
+    previous_by_id = {
+        camera["camera_id"]: camera
         for camera in previous_cameras
-        if isinstance(camera, dict)
-        and camera.get("camera_id") in indeterminate_ids
-        and camera["camera_id"] not in discovered_ids
-    ]
-    if not preserved:
-        return data
-    return {**data, CONF_CAMERAS: [*data[CONF_CAMERAS], *preserved]}
+        if isinstance(camera, dict) and camera.get("camera_id")
+    }
+    merged: list[dict] = []
+    needs_local_refresh = False
+    for camera in data[CONF_CAMERAS]:
+        previous = previous_by_id.get(camera["camera_id"])
+        if "local" not in camera and previous and isinstance(previous.get("local"), dict):
+            merged.append({**camera, "local": dict(previous["local"])})
+            needs_local_refresh = True
+        else:
+            merged.append(camera)
+    if indeterminate_ids:
+        discovered_ids = {camera["camera_id"] for camera in merged}
+        merged.extend(
+            dict(camera)
+            for camera in previous_cameras
+            if isinstance(camera, dict)
+            and camera.get("camera_id") in indeterminate_ids
+            and camera["camera_id"] not in discovered_ids
+        )
+    updated = {**data, CONF_CAMERAS: merged}
+    if needs_local_refresh:
+        updated["local_controls_initialized"] = False
+    return updated
 
 
 class TuyaCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -201,7 +215,7 @@ class TuyaCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data[CONF_USERNAME] = entry.data[CONF_USERNAME]
         if not data[CONF_COUNTRY_CODE] and entry.data.get(CONF_COUNTRY_CODE):
             data[CONF_COUNTRY_CODE] = entry.data[CONF_COUNTRY_CODE]
-        data = _merge_indeterminate_cameras(
+        data = _merge_previous_cameras(
             data, entry.data.get(CONF_CAMERAS, []), login.indeterminate_device_ids,
         )
         if error := self._validate(login, cameras=data[CONF_CAMERAS]):

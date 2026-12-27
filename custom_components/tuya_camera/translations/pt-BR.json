@@ -73,6 +73,10 @@
       "reauth_successful": "A conta Tuya foi reconectada",
       "incomplete_session": "A sessão Tuya está incompleta",
       "reconfigure_successful": "A conta Tuya foi reconectada",
+      "invalid_auth": "Usuário ou senha inválidos",
+      "account_locked": "A conta Tuya está temporariamente bloqueada",
+      "captcha_required": "A Tuya exige captcha; conclua-o primeiro no aplicativo",
+      "mfa_required": "A Tuya exige uma etapa adicional de verificação",
       "cannot_connect": "Não foi possível conectar à Tuya",
       "profile_expired": "O perfil do aplicativo móvel não é mais aceito",
       "unknown": "Erro inesperado"

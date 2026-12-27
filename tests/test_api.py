@@ -3,6 +3,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import aiohttp
 import pytest
 
 from custom_components.tuya_camera.api import (
@@ -15,6 +16,7 @@ from custom_components.tuya_camera.api import (
 from custom_components.tuya_camera.vendor.tuya_mobile.errors import (
     TuyaMobileApiError,
     TuyaMobileProfileExpired,
+    TuyaMobileTransportError,
 )
 
 
@@ -303,4 +305,58 @@ async def test_complete_qr_login_classifies_pending_expired_and_error_responses(
     api = TuyaCameraApi(None)
     with patch("custom_components.tuya_camera.api.TuyaPasswordClient.for_application", return_value=client), \
          pytest.raises(expected_error):
+        await api.async_complete_qr_login(challenge)
+
+
+async def test_complete_qr_login_rejects_untrusted_mobile_api_host():
+    call_mock = AsyncMock()
+    client = SimpleNamespace(
+        profile=None,
+        device_id="",
+        sid=None,
+        ecode=None,
+        uid=None,
+        login_result=None,
+        mobile_url="",
+        _endpoint_from_login=staticmethod(lambda result: (result.get("domain") or {}).get("mobileApiUrl")),
+        _mobile_call=AsyncMock(return_value={
+            "success": True,
+            "result": {
+                "sid": "qr-sid",
+                "ecode": "qr-ecode",
+                "uid": "qr-uid",
+                "partnerIdentity": "qr-partner",
+                "domain": {"mobileApiUrl": "https://untrusted.example.invalid"},
+            },
+        }),
+        _call=call_mock,
+    )
+    challenge = QrLoginChallenge("tuya_smart", "https://a1.tuyaus.com/api.json", "dev", "AZtok")
+    api = TuyaCameraApi(None)
+    with patch("custom_components.tuya_camera.api.TuyaPasswordClient.for_application", return_value=client), \
+         pytest.raises(TuyaMobileApiError, match="untrusted API host"):
+        await api.async_complete_qr_login(challenge)
+    call_mock.assert_not_awaited()
+
+
+async def test_finalize_login_normalizes_discovery_transport_errors():
+    client = SimpleNamespace(
+        profile=None,
+        device_id="",
+        sid=None,
+        ecode=None,
+        uid=None,
+        login_result=None,
+        mobile_url="",
+        _endpoint_from_login=staticmethod(lambda _result: None),
+        _mobile_call=AsyncMock(return_value={
+            "success": True,
+            "result": {"sid": "qr-sid", "ecode": "qr-ecode", "uid": "qr-uid", "partnerIdentity": "qr-partner"},
+        }),
+        _call=AsyncMock(side_effect=aiohttp.ClientError("network down")),
+    )
+    challenge = QrLoginChallenge("tuya_smart", "https://a1.tuyaus.com/api.json", "dev", "AZtok")
+    api = TuyaCameraApi(None)
+    with patch("custom_components.tuya_camera.api.TuyaPasswordClient.for_application", return_value=client), \
+         pytest.raises(TuyaMobileTransportError):
         await api.async_complete_qr_login(challenge)

@@ -351,3 +351,35 @@ async def test_reconfigure_ignores_indeterminate_non_cameras_and_drops_removed_c
         result = await hass.config_entries.flow.async_configure(result["flow_id"], INPUT)
     assert result["type"] is FlowResultType.ABORT
     assert [camera["camera_id"] for camera in existing.data["cameras"]] == ["one"]
+
+
+async def test_reauth_preserves_saved_local_config_when_local_bootstrap_returns_none(hass):
+    existing_data = entry_data(LOGIN)
+    existing_data["cameras"][0]["local"] = {"local_key": "keep-saved-key12", "mac": "aa:bb", "schema": []}
+    existing_data["cameras"][1]["local"] = {"local_key": "old-key-12345678", "mac": "cc:dd", "schema": []}
+    existing = MockConfigEntry(domain=DOMAIN, version=2, unique_id="tuya_smart_account", data=existing_data)
+    existing.add_to_hass(hass)
+
+    # Camera "one" missed local bootstrap (local_config=None), while camera "two" refreshed cleanly.
+    refreshed = replace(
+        LOGIN,
+        cameras=(
+            CameraInfo("one", "Kitchen"),
+            CameraInfo("two", "Doorbell", local_config={"local_key": "new-key-12345678", "mac": "cc:dd", "schema": []}),
+        ),
+    )
+    with patch("custom_components.tuya_camera.config_flow.TuyaCameraApi.async_start_qr_login",
+               return_value=QR_CHALLENGE), \
+         patch("custom_components.tuya_camera.config_flow.TuyaCameraApi.async_complete_qr_login",
+               return_value=refreshed), \
+         patch.object(hass.config_entries, "async_reload", return_value=True):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": "reauth", "entry_id": existing.entry_id}, data=existing.data,
+        )
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {"next_step_id": "reauth_qr"})
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reauth_successful"
+    assert existing.data["cameras"][0]["local"] == {"local_key": "keep-saved-key12", "mac": "aa:bb", "schema": []}
+    assert existing.data["cameras"][1]["local"] == {"local_key": "new-key-12345678", "mac": "cc:dd", "schema": []}
+    assert existing.data["local_controls_initialized"] is False
