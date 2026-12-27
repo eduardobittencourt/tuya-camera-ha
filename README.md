@@ -47,9 +47,10 @@ See [installation](docs/guides/installation.md) for manual setup and
 
 ## Configuration
 
-Select **Tuya Smart** or **Smart Life** and enter the account, password and country
-calling code used in that app (`55` for Brazil). Open a discovered camera and
-enable sound in the player. Use **Reconfigure** to refresh the camera list or
+Sign in with a **QR code** (recommended) by choosing **Tuya Smart** or **Smart Life**
+and your account region, then scanning the code in the mobile app (**Me → scan icon**),
+or use the email/phone and password option (`55` for Brazil). Open a discovered camera
+and enable sound in the player. Use **Reconfigure** to refresh the camera list or
 sign in again; session expiry can also trigger Home Assistant reauthentication.
 
 ## Compatibility and limitations

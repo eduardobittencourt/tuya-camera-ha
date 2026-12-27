@@ -1,16 +1,31 @@
 """Small, typed facade over the vendored Tuya mobile client."""
 from __future__ import annotations
 
+import re
+import secrets
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
 import aiohttp
 
-from .region import endpoint_for_country_code
+from .region import endpoint_for_api_host, endpoint_for_country_code
 from .vendor.tuya_mobile import TuyaMobileApp, TuyaPasswordClient, get_mobile_app_profile
+from .vendor.tuya_mobile.errors import TuyaMobileApiError, TuyaMobileTransportError
+from .vendor.tuya_mobile.password_client import _business_error, _required_login
 
 CAMERA_CATEGORIES = {"sp", "dghsxj"}
+QR_TOKEN_CREATE_API = ("thing.m.user.qr.token.create", "1.0")
+QR_TOKEN_USER_API = ("thing.m.user.qr.token.user.get", "1.0")
+_QR_TOKEN_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,2048}$")
+
+
+class QrLoginPendingError(TuyaMobileApiError):
+    """The QR code has not been approved in the mobile app yet."""
+
+
+class QrLoginExpiredError(TuyaMobileApiError):
+    """The QR code expired or was rejected and must be regenerated."""
 
 
 def _walk(value: Any):
@@ -32,6 +47,19 @@ class CameraInfo:
 
 
 @dataclass(frozen=True)
+class QrLoginChallenge:
+    application: str
+    endpoint: str
+    device_id: str = field(repr=False)
+    token: str = field(repr=False)
+
+    @property
+    def qr_data(self) -> str:
+        """Return the URI payload recognized by the Tuya Smart and Smart Life scanners."""
+        return f"tuyaSmart--qrLogin?token={self.token}"
+
+
+@dataclass(frozen=True)
 class LoginResult:
     username: str
     sid: str
@@ -46,6 +74,25 @@ class LoginResult:
     cameras: tuple[CameraInfo, ...]
     timezone: str = "UTC"
     indeterminate_device_ids: frozenset[str] = frozenset()
+
+
+def _qr_error(response: Any, profile) -> TuyaMobileApiError | None:
+    """Classify QR completion failures before falling back to generic business errors."""
+    if not isinstance(response, dict):
+        return TuyaMobileApiError("Tuya mobile qr login returned an unexpected response")
+    if response.get("success") is False or response.get("errorCode"):
+        code = str(response.get("errorCode") or response.get("code") or "unknown")
+        message = str(response.get("errorMsg") or response.get("msg") or "")
+        marker = f"{code}:{message}".upper()
+        if any(item in marker for item in ("WAIT", "PENDING")):
+            return QrLoginPendingError(f"Tuya mobile qr login pending ({code})")
+        if any(item in marker for item in ("EXPIRE", "QR_LOGIN", "ILLEGAL_PARAM", "INVALID_TOKEN")):
+            return QrLoginExpiredError(f"Tuya mobile qr login expired ({code})")
+        return _business_error(response, "qr login", profile)
+    if not isinstance(response.get("result"), dict):
+        # Tuya returns {"success": True, "result": True} while awaiting mobile approval.
+        return QrLoginPendingError("Tuya mobile qr login is awaiting approval")
+    return None
 
 
 class TuyaCameraApi:
@@ -71,7 +118,113 @@ class TuyaCameraApi:
             max_login_attempts=1,
         )
         mobile_session = await client.login_with_password(password, country_code)
-        user_info = await client._call("smartlife.m.user.info.get", {})
+        return await self._async_finalize_login(
+            client,
+            selected,
+            sid=mobile_session.sid,
+            ecode=mobile_session.ecode or "",
+            uid=mobile_session.uid or "",
+            endpoint=mobile_session.endpoint,
+            username=username.strip(),
+            country_code=country_code,
+            phone_device_id=profile.stable_device_id(username),
+        )
+
+    async def async_start_qr_login(
+        self,
+        application: str,
+        *,
+        endpoint: str,
+        device_id: str | None = None,
+    ) -> QrLoginChallenge:
+        """Request a single QR login token from Tuya's mobile gateway."""
+        selected = TuyaMobileApp(application)
+        resolved_device_id = device_id or secrets.token_hex(22)
+        client = TuyaPasswordClient.for_application(
+            selected,
+            self._session,
+            username="",
+            endpoint=endpoint,
+            max_login_attempts=1,
+        )
+        client.device_id = resolved_device_id
+        response = await client._mobile_call(*QR_TOKEN_CREATE_API, {})
+        if error := _business_error(response, "qr token create", client.profile):
+            raise error
+        token = response.get("result") if isinstance(response, dict) else None
+        if not isinstance(token, str) or not _QR_TOKEN_PATTERN.fullmatch(token):
+            raise TuyaMobileApiError("Tuya mobile qr token create returned an invalid token")
+        return QrLoginChallenge(
+            application=selected.value,
+            endpoint=endpoint,
+            device_id=resolved_device_id,
+            token=token,
+        )
+
+    async def async_complete_qr_login(
+        self,
+        challenge: QrLoginChallenge,
+        *,
+        country_code: str = "",
+    ) -> LoginResult:
+        """Exchange an approved QR token for a full mobile session and camera list."""
+        selected = TuyaMobileApp(challenge.application)
+        client = TuyaPasswordClient.for_application(
+            selected,
+            self._session,
+            username="",
+            endpoint=challenge.endpoint,
+            max_login_attempts=1,
+        )
+        client.device_id = challenge.device_id
+        response = await client._mobile_call(*QR_TOKEN_USER_API, {"token": challenge.token})
+        if error := _qr_error(response, client.profile):
+            raise error
+        login = _required_login(response, "qr login", profile=client.profile)
+        endpoint = challenge.endpoint
+        if returned := client._endpoint_from_login(login):
+            canonical = endpoint_for_api_host(urlsplit(returned).hostname or "")
+            if canonical is None:
+                raise TuyaMobileApiError("Tuya mobile qr login returned an untrusted API host")
+            endpoint = canonical
+        client.sid = str(login["sid"])
+        client.ecode = str(login["ecode"])
+        client.uid = str(login["uid"])
+        client.login_result = dict(login)
+        client.mobile_url = endpoint
+        resolved_username = str(login.get("email") or login.get("username") or "").strip()
+        resolved_country = str(login.get("phoneCode") or country_code or "").strip().lstrip("+")
+        return await self._async_finalize_login(
+            client,
+            selected,
+            sid=client.sid,
+            ecode=client.ecode,
+            uid=client.uid,
+            endpoint=endpoint,
+            username=resolved_username,
+            country_code=resolved_country,
+            phone_device_id=challenge.device_id,
+        )
+
+    async def _async_finalize_login(
+        self,
+        client,
+        selected: TuyaMobileApp,
+        *,
+        sid: str,
+        ecode: str,
+        uid: str,
+        endpoint: str,
+        username: str,
+        country_code: str,
+        phone_device_id: str,
+    ) -> LoginResult:
+        try:
+            user_info = await client._call("smartlife.m.user.info.get", {})
+            indeterminate: set[str] = set()
+            cameras = await self._async_discover_devices(client, indeterminate=indeterminate)
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise TuyaMobileTransportError("Tuya mobile discovery request failed") from err
         login_data = getattr(client, "login_result", None) or {}
         partner = next(
             (
@@ -81,24 +234,29 @@ class TuyaCameraApi:
             ),
             "",
         )
-        indeterminate: set[str] = set()
-        cameras = await self._async_discover_devices(client, indeterminate=indeterminate)
         cameras = [CameraInfo(camera.device_id, camera.name, camera.product_id,
                               await self.async_local_config(client, camera)) for camera in cameras]
         discovered_ids = {camera.device_id for camera in cameras}
         return LoginResult(
-            username=username.strip(),
-            sid=mobile_session.sid,
-            ecode=mobile_session.ecode or "",
-            uid=mobile_session.uid or "",
+            username=username,
+            sid=sid,
+            ecode=ecode,
+            uid=uid,
             partner_identity=partner,
-            endpoint=mobile_session.endpoint,
-            api_host=urlsplit(mobile_session.endpoint).hostname or "",
-            phone_device_id=profile.stable_device_id(username),
+            endpoint=endpoint,
+            api_host=urlsplit(endpoint).hostname or "",
+            phone_device_id=phone_device_id,
             application=selected.value,
             country_code=country_code,
             cameras=tuple(cameras),
-            timezone=next((str(item.get("timezoneId") or item.get("timezone")) for item in _walk([login_data, user_info]) if item.get("timezoneId") or item.get("timezone")), "UTC"),
+            timezone=next(
+                (
+                    str(item.get("timezoneId") or item.get("timezone"))
+                    for item in _walk([login_data, user_info])
+                    if item.get("timezoneId") or item.get("timezone")
+                ),
+                "UTC",
+            ),
             indeterminate_device_ids=frozenset(indeterminate - discovered_ids),
         )
 
@@ -182,21 +340,32 @@ class TuyaCameraApi:
         except (RuntimeError, ValueError, TypeError, AttributeError, aiohttp.ClientError, TimeoutError):
             return None
 
-    async def async_prepare_local_controls(self, data: dict) -> list[dict]:
-        """One-time provisioning for entries created before LAN support."""
+    async def async_prepare_local_controls(self, data: dict) -> tuple[list[dict], list[str]]:
+        """Provision or retry LAN credentials; return cameras and any still-pending IDs."""
         client = TuyaPasswordClient.for_application(
             TuyaMobileApp(data["application"]), self._session, username=data["username"],
             endpoint=f"https://{data['api_host']}/api.json",
         )
         client.sid, client.ecode, client.uid = data["sid"], data["ecode"], data["uid"]
         client.device_id = data["phone_device_id"]
+        pending_ids = set(data.get("local_refresh_pending") or ())
         cameras = []
+        still_pending = []
         for camera in data["cameras"]:
+            camera_id = camera["camera_id"]
+            if pending_ids and camera_id not in pending_ids:
+                cameras.append(camera)
+                continue
             local = await self.async_local_config(
-                client, CameraInfo(camera["camera_id"], camera["camera_name"], camera.get("product_id", "")),
+                client, CameraInfo(camera_id, camera["camera_name"], camera.get("product_id", "")),
             )
-            cameras.append({**camera, **({"local": local} if local else {})})
-        return cameras
+            if local:
+                cameras.append({**camera, "local": local})
+            else:
+                cameras.append(camera)
+                if camera_id in pending_ids:
+                    still_pending.append(camera_id)
+        return cameras, still_pending
 
     async def async_prepare_local_media(self, data: dict) -> list[dict]:
         """Provision media credentials once; never use cloud signaling here."""

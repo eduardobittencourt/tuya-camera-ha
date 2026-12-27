@@ -1,4 +1,20 @@
 """Route a Tuya account to the same data center as its mobile-app country."""
+from __future__ import annotations
+
+from urllib.parse import urlsplit
+
+REGION_ENDPOINTS: dict[str, str] = {
+    "americas": "https://a1.tuyaus.com/api.json",
+    "europe": "https://a1.tuyaeu.com/api.json",
+    "asia_pacific": "https://a1-sg.iotbing.com/api.json",
+    "india": "https://a1.tuyain.com/api.json",
+    "china": "https://a1.tuyacn.com/api.json",
+}
+_HOST_ENDPOINTS: dict[str, str] = {
+    host: endpoint
+    for endpoint in REGION_ENDPOINTS.values()
+    if (host := urlsplit(endpoint).hostname)
+}
 
 US_CODES = {
     "1", "7", "51", "52", "53", "54", "55", "56", "57", "58",
@@ -16,15 +32,28 @@ ASIA_PACIFIC_CODES = {
 }
 
 
+def endpoint_for_region(region: str) -> str:
+    """Return Tuya's mobile API endpoint for a named account region."""
+    try:
+        return REGION_ENDPOINTS[region]
+    except KeyError as err:
+        raise ValueError(f"Unsupported Tuya region: {region!r}") from err
+
+
+def endpoint_for_api_host(api_host: str) -> str | None:
+    """Return the canonical endpoint for a known Tuya mobile API host."""
+    return _HOST_ENDPOINTS.get(api_host.strip().lower())
+
+
 def endpoint_for_country_code(country_code: str) -> str:
     """Return Tuya's mobile API endpoint for an international calling code."""
     code = country_code.strip().lstrip("+")
     if code in US_CODES:
-        return "https://a1.tuyaus.com/api.json"
+        return REGION_ENDPOINTS["americas"]
     if code in INDIA_CODES:
-        return "https://a1.tuyain.com/api.json"
+        return REGION_ENDPOINTS["india"]
     if code in CHINA_CODES:
-        return "https://a1.tuyacn.com/api.json"
+        return REGION_ENDPOINTS["china"]
     if code in ASIA_PACIFIC_CODES:
-        return "https://a1-sg.iotbing.com/api.json"
-    return "https://a1.tuyaeu.com/api.json"
+        return REGION_ENDPOINTS["asia_pacific"]
+    return REGION_ENDPOINTS["europe"]

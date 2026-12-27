@@ -67,14 +67,35 @@ class RuntimeData:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    if not entry.data.get("local_controls_initialized"):
-        cameras = await TuyaCameraApi(async_get_clientsession(hass)).async_prepare_local_controls(entry.data)
-        hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_CAMERAS: cameras,
-                                                          "local_controls_initialized": True})
+    if not entry.data.get("local_controls_initialized") or entry.data.get("local_refresh_pending"):
+        cameras, pending_refresh = await TuyaCameraApi(
+            async_get_clientsession(hass)
+        ).async_prepare_local_controls(entry.data)
+        updated = {
+            **entry.data,
+            CONF_CAMERAS: cameras,
+            "local_controls_initialized": True,
+        }
+        if pending_refresh:
+            updated["local_refresh_pending"] = pending_refresh
+        else:
+            updated.pop("local_refresh_pending", None)
+        if any(
+            (local := camera.get("local")) and local.get("local_key") and not local.get("media_password")
+            for camera in cameras
+        ):
+            updated["local_media_initialized"] = False
+        hass.config_entries.async_update_entry(entry, data=updated)
     if not entry.data.get("local_media_initialized"):
         cameras = await TuyaCameraApi(async_get_clientsession(hass)).async_prepare_local_media(entry.data)
-        hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_CAMERAS: cameras,
-                                                          "local_media_initialized": True})
+        missing_media = any(
+            (local := camera.get("local")) and local.get("local_key") and not local.get("media_password")
+            for camera in cameras
+        )
+        hass.config_entries.async_update_entry(
+            entry,
+            data={**entry.data, CONF_CAMERAS: cameras, "local_media_initialized": not missing_media},
+        )
     # Resolve locally, even on entries provisioned before media support. Never
     # fetch a cloud address or require users to enter host/key/port information.
     cameras = []
