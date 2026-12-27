@@ -87,3 +87,56 @@ async def test_reauthentication_rejects_a_different_account(hass):
         result = await hass.config_entries.flow.async_configure(result["flow_id"], INPUT)
     assert result["reason"] == "wrong_account"
     assert existing.data["sid"] == LOGIN.sid
+
+
+async def test_reconfigure_preserves_previously_configured_camera_on_probe_failure(hass):
+    from dataclasses import replace
+
+    from custom_components.tuya_camera.config_flow import entry_data
+
+    existing_data = entry_data(LOGIN)
+    existing_data["cameras"][1]["local"] = {"local_key": "keep-this-local!"}
+    existing = MockConfigEntry(domain=DOMAIN, version=2, unique_id="tuya_smart_account", data=existing_data)
+    existing.add_to_hass(hass)
+
+    # Camera "one" succeeds, camera "two" had a failed RTC probe, and "unknown-light" is not a camera.
+    partial = replace(
+        LOGIN,
+        cameras=(LOGIN.cameras[0],),
+        indeterminate_device_ids=frozenset({"two", "unknown-light"}),
+    )
+    with patch("custom_components.tuya_camera.config_flow.TuyaCameraApi.async_login", return_value=partial), \
+         patch.object(hass.config_entries, "async_reload", return_value=True) as reload:
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": "reconfigure", "entry_id": existing.entry_id},
+        )
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], INPUT)
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "reconfigure_successful"
+    assert [camera["camera_id"] for camera in existing.data["cameras"]] == ["one", "two"]
+    assert existing.data["cameras"][1]["local"] == {"local_key": "keep-this-local!"}
+    reload.assert_awaited_once_with(existing.entry_id)
+
+
+async def test_reconfigure_ignores_indeterminate_non_cameras_and_drops_removed_camera(hass):
+    from dataclasses import replace
+
+    from custom_components.tuya_camera.config_flow import entry_data
+
+    existing = MockConfigEntry(domain=DOMAIN, version=2, unique_id="tuya_smart_account", data=entry_data(LOGIN))
+    existing.add_to_hass(hass)
+
+    # Only camera "one" remains; "two" is gone and "unknown-light" is an unrelated probe error.
+    refreshed = replace(
+        LOGIN,
+        cameras=(LOGIN.cameras[0],),
+        indeterminate_device_ids=frozenset({"unknown-light"}),
+    )
+    with patch("custom_components.tuya_camera.config_flow.TuyaCameraApi.async_login", return_value=refreshed), \
+         patch.object(hass.config_entries, "async_reload", return_value=True):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": "reconfigure", "entry_id": existing.entry_id},
+        )
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], INPUT)
+    assert result["type"] is FlowResultType.ABORT
+    assert [camera["camera_id"] for camera in existing.data["cameras"]] == ["one"]

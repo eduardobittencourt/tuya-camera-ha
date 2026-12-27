@@ -179,7 +179,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_remove_config_entry_device(
-    hass: HomeAssistant, config_entry: ConfigEntry, device_entry: dr.DeviceEntry,
+    _hass: HomeAssistant, config_entry: ConfigEntry, device_entry: dr.DeviceEntry,
 ) -> bool:
     """Allow deleting devices for cameras no longer present in the config entry."""
     active_ids = _configured_camera_ids(config_entry)

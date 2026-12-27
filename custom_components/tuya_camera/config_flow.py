@@ -72,6 +72,25 @@ def entry_data(login: LoginResult) -> dict:
     }
 
 
+def _merge_indeterminate_cameras(
+    data: dict, previous_cameras: list[dict], indeterminate_ids: frozenset[str],
+) -> dict:
+    """Keep previously configured cameras whose RTC capability probe failed."""
+    if not indeterminate_ids:
+        return data
+    discovered_ids = {camera["camera_id"] for camera in data[CONF_CAMERAS]}
+    preserved = [
+        dict(camera)
+        for camera in previous_cameras
+        if isinstance(camera, dict)
+        and camera.get("camera_id") in indeterminate_ids
+        and camera["camera_id"] not in discovered_ids
+    ]
+    if not preserved:
+        return data
+    return {**data, CONF_CAMERAS: [*data[CONF_CAMERAS], *preserved]}
+
+
 class TuyaCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """One entry per Tuya account, with all discovered cameras."""
 
@@ -85,10 +104,10 @@ class TuyaCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         )
 
     @staticmethod
-    def _validate(login: LoginResult) -> str | None:
+    def _validate(login: LoginResult, cameras: tuple | list | None = None) -> str | None:
         if not all((login.partner_identity, login.sid, login.ecode, login.uid)):
             return "incomplete_session"
-        if not login.cameras:
+        if not (login.cameras if cameras is None else cameras):
             return "no_devices"
         return None
 
@@ -130,10 +149,12 @@ class TuyaCameraConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             else:
                 if login.uid != entry.data[CONF_UID] or login.application != entry.data[CONF_APPLICATION]:
                     return self.async_abort(reason="wrong_account")
-                if error := self._validate(login):
+                data = _merge_indeterminate_cameras(
+                    entry_data(login), entry.data.get(CONF_CAMERAS, []), login.indeterminate_device_ids,
+                )
+                if error := self._validate(login, cameras=data[CONF_CAMERAS]):
                     errors["base"] = error
                 else:
-                    data = entry_data(login)
                     if entry.data.get("confirmed_entities_policy"):
                         data["confirmed_entities_policy"] = entry.data["confirmed_entities_policy"]
                     return self.async_update_reload_and_abort(entry, data=data)
