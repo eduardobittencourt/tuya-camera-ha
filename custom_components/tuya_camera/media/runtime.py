@@ -5,6 +5,7 @@ import asyncio
 import json
 import secrets
 import time
+from collections import deque
 from contextlib import suppress
 
 from .cloud import CloudAccount, CloudSession, MediaAuthenticationError, MediaError
@@ -14,6 +15,8 @@ from .rtsp import MediaSource, RtspServer
 SNAPSHOT_TELEMETRY_TIMEOUT = 3.0
 IDLE_REFRESH_TIMEOUT = 5.0
 MAX_MISSED_REFRESHES = 2
+MAX_DRY_SESSIONS = 2
+DRY_SESSION_PAUSE = 120.0
 
 
 class MediaRuntime:
@@ -34,6 +37,9 @@ class MediaRuntime:
         self._signaling_locks: dict[str, asyncio.Lock] = {}
         self._starting_media: dict[str, int] = {}
         self._missed_refreshes: dict[str, int] = {}
+        self.last_lan: dict[str, LanSession] = {}
+        self.lan_history: dict[str, deque] = {}
+        self._dry_sessions: dict[str, int] = {}
         self.server = None
         self._direct_lock = asyncio.Lock()
         self.direct_servers: dict[str, RtspServer] = {}
@@ -188,13 +194,35 @@ class MediaRuntime:
             local["host"] = signaling.host
         if codec := self.sources.get(cid, {}).get("audio_codec"):
             local["audio_codec"] = codec
-        return LanSession(
+        session = LanSession(
             {**camera, "local": local}, self.data["uid"], packet, signaling=signaling,
             on_audio_codec=lambda detected: self._audio_codec_detected(cid, detected),
         )
+        self.last_lan[cid] = session
+        self.lan_history.setdefault(cid, deque(maxlen=12)).append((session.trace, session.stats))
+        return session
+
+    def _check_pause(self, cid: str) -> None:
+        """Stop retrying a camera that keeps accepting sessions without sending video.
+
+        Repeated sessions can leave these cameras refusing every client until a power cycle.
+        """
+        last = self.last_lan.get(cid)
+        if last is None:
+            return
+        if last.stats["Video"] or last.phase != "media":
+            self._dry_sessions.pop(cid, None)
+            return
+        if not last.trace.get("counted"):
+            last.trace["counted"] = True
+            self._dry_sessions[cid] = self._dry_sessions.get(cid, 0) + 1
+        if self._dry_sessions.get(cid, 0) >= MAX_DRY_SESSIONS and time.monotonic() - last.epoch < DRY_SESSION_PAUSE:
+            raise MediaError("Paused after sessions without video")
 
     async def _open(self, camera, lan, packet):
         cid = camera["camera_id"]
+        if lan:
+            self._check_pause(cid)
         session = None
         signaling = None
         broker = wake = None
@@ -399,9 +427,12 @@ class MediaRuntime:
             session if session is not None and isinstance(session, LanSession) and not session.failed.is_set() else None
         )
         if operation == "stats":
-            if active_session is None:
+            # Keep the last attempt readable after its viewer has gone.
+            last = active_session or self.last_lan.get(camera_id)
+            if last is None:
                 raise MediaError("Local media is inactive")
-            return {"dps": dict(active_session.stats)}
+            return {"dps": {"active": active_session is not None, "phase": last.phase,
+                            **last.stats, "trace": last.trace}}
         target = active_session or self.command_signalings.get(camera_id)
         if target is None and camera_id in self.persistent_cameras:
             if operation == "status":

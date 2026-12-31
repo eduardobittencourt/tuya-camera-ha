@@ -13,6 +13,7 @@ import time
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 
 from aioice import stun
@@ -22,6 +23,7 @@ from .crypto import (
     authenticate,
     encrypt_raw,
     open_media_packet,
+    open_record,
     pack_signal,
     seal,
     unpack_signal,
@@ -42,6 +44,25 @@ STARTUP = (
     "78563412030001000000000006000000080000000000000000000000",
     "78563412050001000000000006000400080000000000000004000000",
 )
+CONTROL_MAGIC = b"\x78\x56\x34\x12"
+
+
+def control_command(kind: int, sub_command: int, payload: bytes) -> bytes:
+    """Build one little-endian control message for conversation 0."""
+    return struct.pack("<IIIII", 0x12345678, kind, 0, sub_command, len(payload)) + payload
+
+
+# Sent only when STARTUP brings no video. Other open clients send these to other
+# models: tuya-lan (type 6, HD clarity) and tuya-ipc-p2p-sdk (capabilities).
+EXTRA_STARTUP = (
+    control_command(6, 5, bytes(4)),
+    control_command(0, 0x15, b'{"cmd":"capability_exchange_req","protocol_version":1,'
+                             b'"data":{"capabilities":{"opus_encode":0,"opus_decode":0}}}\x00'),
+    control_command(0x10004, 9, struct.pack("<II", 0, 4)),
+    control_command(0x10003, 6, bytes(8)),
+)
+ESCALATION_DELAY = 3.0
+MAX_TRACE = 24
 
 
 def random_ascii(length: int) -> str:
@@ -328,6 +349,9 @@ class LanSession(asyncio.DatagramProtocol):
         self.peer: tuple[str, int] | None = None
         self.ufrag, self.password = random_ascii(4), random_ascii(24)
         self.aes_key = b""
+        self.offered_key = b""
+        self.trace: dict = {"since": datetime.now(UTC).strftime("%H:%M:%S"), "stage": "not_started",
+                            "keys_equal": None, "replies": [], "kcp": {}, "media_commands": {}, "nal_types": {}, "opened_with": {}, "camera_closed": None}
         self.tasks: set[asyncio.Task] = set()
         self.channels: dict[int, KCP] = {}
         self.peers: dict[int, tuple[str, int]] = {}
@@ -383,12 +407,16 @@ class LanSession(asyncio.DatagramProtocol):
 
     def _done(self, task: asyncio.Task) -> None:
         if not task.cancelled() and task.exception() is not None:
+            # Our own fixed texts or the error type; nothing from the device.
+            err = task.exception()
+            self.trace.setdefault("ended", str(err) if type(err) is TimeoutError else type(err).__name__)
             self.failed.set()
             if not self.signals.full():
                 self.signals.put_nowait(None)
 
     async def _watch_signaling(self) -> None:
         await self.signaling.failed.wait()
+        self.trace.setdefault("ended", "signaling_lost")
         self.failed.set()
 
     async def connect(self) -> None:
@@ -423,7 +451,7 @@ class LanSession(asyncio.DatagramProtocol):
             "trace_id": f"{str(uuid.uuid4()).upper()}_{device_id}_{int(time.time()) * 1000}",
         }
         self._session_header = header
-        offered_key = random_ascii(16).encode()
+        offered_key = self.offered_key = random_ascii(16).encode()
         sdp = "\r\n".join((
             "v=0", f"o=- {int(time.time())} 1 IN IP4 127.0.0.1", "s=-", "t=0 0",
             "a=group:BUNDLE imm0", f"a=msid-semantic: WMS {session}",
@@ -461,6 +489,7 @@ class LanSession(asyncio.DatagramProtocol):
                         self.peer = self.host, int(parts[5])
                 elif h.get("type") == "disconnect":
                     raise ConnectionError("Camera refused LAN session")
+        self.trace["keys_equal"] = self.offered_key == self.aes_key
         self.phase = "ice"
         async with asyncio.timeout(20):
             while not self.ice.is_set():
@@ -476,10 +505,12 @@ class LanSession(asyncio.DatagramProtocol):
         self.phase = "media_login"
         channel = self._channel(0)
         self.task(self._tick())
+        self.task(self._watch_disconnect(session))
         # Firmware login token, not a password-storage hash; the camera requires MD5.
         token = hashlib.md5((self.local["media_password"] + "||" + self.local["local_key"]).encode()).hexdigest()
         login = struct.pack("<II", 0x12345678, 1) + b"admin".ljust(32, b"\0") + token.encode().ljust(32, b"\0") + bytes(32)
         step_delay = .12 if self._owns_signaling else .03
+        self.trace["stage"] = "standard"
         for message in [login, *(bytes.fromhex(raw) for raw in STARTUP)]:
             channel.send(seal(self.aes_key, message))
             await asyncio.sleep(step_delay)
@@ -490,6 +521,39 @@ class LanSession(asyncio.DatagramProtocol):
             with suppress(TimeoutError):
                 await asyncio.wait_for(self._audio_seen.wait(), .5)
         self.phase = "media"
+        if not self.stats["Video"]:
+            self.task(self._escalate(login, step_delay))
+
+    async def _send_control(self, key: bytes, messages, delay: float) -> None:
+        for message in messages:
+            self._channel(0).send(seal(key, message))
+            await asyncio.sleep(delay)
+
+    async def _escalate(self, login: bytes, delay: float) -> None:
+        """Try the known start variants inside this one session, stopping at the first video."""
+        await asyncio.sleep(ESCALATION_DELAY)
+        if self.stats["Video"]:
+            return
+        self.trace["stage"] = "extra_commands"
+        await self._send_control(self.aes_key, EXTRA_STARTUP, delay)
+        await asyncio.sleep(ESCALATION_DELAY)
+        # A control reply proves the camera reads our records, so the key is not the problem.
+        if self.stats["Video"] or self.trace["replies"] or self.offered_key == self.aes_key:
+            return
+        self.trace["stage"] = "offer_key"
+        startup = [login, *(bytes.fromhex(raw) for raw in STARTUP), *EXTRA_STARTUP]
+        await self._send_control(self.offered_key, startup, delay)
+
+    async def _watch_disconnect(self, session: str) -> None:
+        """Note why the camera closes a running session; upstream leaves these frames unread."""
+        while True:
+            frame = await self.signals.get()
+            if frame is None:
+                return
+            header, msg = frame.get("header", {}), frame.get("msg", {})
+            if header.get("sessionid") == session and header.get("type") == "disconnect":
+                reason = msg.get("close_reason") if isinstance(msg, dict) else None
+                self.trace["camera_closed"] = reason if isinstance(reason, int) else "unknown"
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         if addr[0] != self.host:
@@ -525,6 +589,7 @@ class LanSession(asyncio.DatagramProtocol):
                     raise ValueError("Invalid KCP batch length")
                 channel = self._channel(conv)
                 self.peers[conv] = addr
+                self._count("kcp", f"{conv}:{ {81: 'data', 82: 'ack'}.get(body[4], 'window') }")
                 channel.input(body[:size], int(time.monotonic() * 1000) & 0xFFFFFFFF)
                 body = body[size:]
         except (ValueError, BufferError, struct.error):
@@ -536,8 +601,45 @@ class LanSession(asyncio.DatagramProtocol):
                 raise BufferError("Too many camera conversations")
             def output(data):
                 self.transport.sendto(data + authenticate(self.aes_key, data), self.peers.get(conv, self.peer))
-            self.channels[conv] = KCP(conv, output, self._media)
+            self.channels[conv] = KCP(conv, output, lambda data: self._message(conv, data))
         return self.channels[conv]
+
+    def _count(self, group: str, name: str) -> None:
+        counts = self.trace[group]
+        if name in counts or len(counts) < MAX_TRACE:
+            counts[name] = counts.get(name, 0) + 1
+
+    def _message(self, conv: int, data: bytes) -> None:
+        """Open a record with whichever session key fits, then route control or media."""
+        for name, key in (("answer", self.aes_key), ("offer", self.offered_key)):
+            try:
+                plain = open_record(key, data)
+            except ValueError:
+                continue
+            if conv == 0 and not plain.startswith(CONTROL_MAGIC):
+                continue
+            self._count("opened_with", name)
+            if plain.startswith(CONTROL_MAGIC):
+                self._control_reply(plain)
+            else:
+                if len(plain) >= 4:
+                    self._count("media_commands", hex(struct.unpack_from("<I", plain)[0]))
+                self._media(data, key)
+            return
+        self._count("opened_with", "none")
+
+    def _control_reply(self, plain: bytes) -> None:
+        """Keep only the shape and first bytes; a login reply could echo the token."""
+        if len(self.trace["replies"]) >= MAX_TRACE or len(plain) < 8:
+            return
+        kind = struct.unpack_from("<I", plain, 4)[0]
+        reply = {"type": hex(kind), "size": len(plain)}
+        if kind == 1:
+            reply["status"] = plain[8:12].hex()
+        elif len(plain) >= 20:
+            reply["sub"] = hex(struct.unpack_from("<I", plain, 12)[0])
+            reply["data"] = plain[20:36].hex()
+        self.trace["replies"].append(reply)
 
     async def _tick(self) -> None:
         while True:
@@ -581,10 +683,11 @@ class LanSession(asyncio.DatagramProtocol):
         step = elapsed_ms * 90 if elapsed_ms <= 60_000 else 3000
         return (self.video_time + step) & 0xFFFFFFFF
 
-    def _media(self, data: bytes) -> None:
-        cmd, payload, rtp_pt, timestamp_ms = open_media_packet(self.aes_key, data)
+    def _media(self, data: bytes, key: bytes | None = None) -> None:
+        cmd, payload, rtp_pt, timestamp_ms = open_media_packet(key or self.aes_key, data)
         if cmd == 0x10003 and len(payload) >= 2:
             nal = payload[0] & 31
+            self._count("nal_types", str(nal))
             if nal in (7, 8):
                 self._seen_params.add(nal)
                 if {7, 8}.issubset(self._seen_params):
@@ -637,4 +740,6 @@ class LanSession(asyncio.DatagramProtocol):
                 self.transport = None
             if self._owns_signaling:
                 await self.signaling.close()
+            self.trace.setdefault("ended", "closed_here")
+            self.trace["until"] = datetime.now(UTC).strftime("%H:%M:%S")
             self.failed.set()
