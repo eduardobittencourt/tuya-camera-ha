@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Start LAN video on protocol 3.4 devices that accept a session but ignore the
+  usual start commands, such as some video intercoms.
+- Skip leading black pictures in snapshots.
+- Pause LAN retries for two minutes after two sessions without video.
+
 ## 0.6.0 — QR code login and stale device cleanup
 
 - Add QR code sign-in and reconnection for Tuya Smart and Smart Life accounts,

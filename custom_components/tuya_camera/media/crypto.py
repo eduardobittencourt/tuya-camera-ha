@@ -122,6 +122,13 @@ def seal(key: bytes, plain: bytes) -> bytes:
     return iv + encrypt(key, plain, iv)
 
 
+def open_record(key: bytes, data: bytes) -> bytes:
+    """Decrypt one authenticated media record (IV followed by AES-CBC)."""
+    if len(data) < 32:
+        raise ValueError("Short media message")
+    return decrypt(key, data[16:], data[:16])
+
+
 def open_media_packet(key: bytes, data: bytes) -> tuple[int, bytes, int | None, int]:
     if len(data) < 32:
         raise ValueError("Short media message")

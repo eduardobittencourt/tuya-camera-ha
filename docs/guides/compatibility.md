@@ -19,6 +19,14 @@ This describes one unit. Firmware is not a unique model identifier. Positivo's
 own branded account login is not implemented. Synthetic H.264/H.265 tests do
 not establish support for additional retail models.
 
+## Community-tested video intercom
+
+One wired **Trudian TD-R88PHY** intercom, firmware **1.01.38**, linked to Tuya Smart,
+has shown live LAN H.264 video, received audio and snapshots on Home Assistant
+Core 2026.12.4, HA OS aarch64. It needs the additional start commands that are
+sent when the usual sequence brings no video. This describes one unit; doorbell
+calls, door relays and two-way audio are not covered by the integration.
+
 ## Supported behavior and limits
 
 - H.264 passes through; H.265 is converted to H.264 at 720p / 15 fps.

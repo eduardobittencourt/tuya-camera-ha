@@ -12,6 +12,11 @@ WRITE_TIMEOUT = 5
 OUTPUT_PIPE = "pipe:1"
 
 
+# Some intercoms start with black pictures; take the first one that shows something.
+NOT_BLACK = ("blackframe=amount=0:threshold=20,"
+             "metadata=mode=select:key=lavfi.blackframe.pblack:value=98:function=less")
+
+
 class FfmpegRelay:
     """Expose H.264/AAC MPEG-TS over loopback for native HA streaming."""
 
@@ -89,7 +94,8 @@ class FfmpegRelay:
             process = await asyncio.create_subprocess_exec(
                 self.binary, "-hide_banner", "-loglevel", "error", "-nostdin", "-rtsp_transport", "tcp",
                 "-timeout", "35000000", "-allowed_media_types", "video", "-fpsprobesize", "0",
-                *probe, "-user_agent", "TuyaCameraSnapshot", "-i", self.source(), "-frames:v", "1", "-f", "image2pipe",
+                *probe, "-user_agent", "TuyaCameraSnapshot", "-i", self.source(), "-t", "10", "-vf", NOT_BLACK,
+                "-frames:v", "1", "-f", "image2pipe",
                 "-c:v", "mjpeg", OUTPUT_PIPE, stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
             )
